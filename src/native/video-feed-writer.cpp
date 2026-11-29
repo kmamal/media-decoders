@@ -187,7 +187,8 @@ VideoFeedWriter::behindReader (int64_t segment, double end)
 		position_time = header->position_time.load(std::memory_order_relaxed);
 	});
 	if (!has) { return false; }
-	return segment < position_segment || (segment == position_segment && end <= position_time + TIME_EPSILON);
+	if (segment < position_segment) { return !header->control.seeking(); }
+	return segment == position_segment && end <= position_time + TIME_EPSILON;
 }
 
 void
