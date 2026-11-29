@@ -76,7 +76,7 @@ struct Requested {
 	bool changed = false;
 };
 
-class FileCore : private TrackHost {
+class FileCore final : private TrackHost {
 public:
 	static void captureLogs () { LogCapture::install(); }
 

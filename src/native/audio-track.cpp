@@ -21,7 +21,7 @@ AudioTrack::_openCodec (std::unique_lock<std::mutex> &)
 }
 
 void
-AudioTrack::_configure (AVCodecContext *ctx)
+AudioTrack::_configure (AVCodecContext *)
 {
 	_pipeline.open(stream, _host.startTime());
 	_pipeline.restart(_segment_start);
