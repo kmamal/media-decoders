@@ -14,7 +14,7 @@ public:
 	std::mutex mutex;
 	std::condition_variable cond;
 
-	bool random_access = false;
+	bool windowed = false;
 	int64_t size = -1;
 	int64_t ahead_limit = 0;
 	int64_t behind_limit = 0;

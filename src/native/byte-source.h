@@ -29,6 +29,7 @@ private:
 	Napi::Value close (const Napi::CallbackInfo &info);
 };
 
+Napi::Value copyBytes (const Napi::CallbackInfo &info);
 InputSource inputSourceFrom (Napi::Value value);
 
 #endif // _MEDIA_DECODERS_BYTE_SOURCE_H_

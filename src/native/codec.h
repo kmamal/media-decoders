@@ -20,6 +20,7 @@ public:
 
 	int open (const AVCodecParameters *params, AVRational time_base, int threads, const std::function<void (AVCodecContext *)> &configure);
 	void close ();
+	AVCodecContext *release ();
 	bool opened () const { return _ctx != nullptr; }
 	AVCodecContext *context () const { return _ctx; }
 

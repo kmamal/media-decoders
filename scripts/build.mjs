@@ -19,13 +19,18 @@ console.log("build in", C.dir.build)
 
 const werror = C.isSet(process.env.MEDIA_DECODERS_WERROR ?? '1') ? 1 : 0
 
+const sanitize = process.env.MEDIA_DECODERS_SANITIZE ?? ''
+if (![ '', 'address', 'thread' ].includes(sanitize)) {
+	throw new Error(`MEDIA_DECODERS_SANITIZE must be 'address' or 'thread', not '${sanitize}'`)
+}
+
 let archFlag = ''
 if (process.env.CROSS_COMPILE_ARCH) {
 	archFlag = `--arch ${process.env.CROSS_COMPILE_ARCH}`
 }
 
 process.chdir(C.dir.root)
-execSync(`npx -y node-gyp rebuild ${archFlag} -j max --verbose -- -Dwerror=${werror}`, {
+execSync(`npx -y node-gyp rebuild ${archFlag} -j max --verbose -- -Dwerror=${werror} -Dsanitize=${sanitize}`, {
 	stdio: 'inherit',
 	env: {
 		...process.env,
@@ -57,6 +62,6 @@ await copyFfmpeg(ffmpegDir)
 await copyFfmpeg(FFMPEG_LIB)
 
 // Strip binaries on linux
-if (C.platform === 'linux') {
+if (C.platform === 'linux' && !sanitize) {
 	execSync(`strip -s "${Path.join(C.dir.dist, 'media_decoders.node')}"`)
 }

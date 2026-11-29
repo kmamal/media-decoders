@@ -24,6 +24,7 @@ private:
 	Napi::Value setLoop (const Napi::CallbackInfo &info);
 	Napi::Value attach (const Napi::CallbackInfo &info);
 	Napi::Value detach (const Napi::CallbackInfo &info);
+	Napi::Value attachedTracks (const Napi::CallbackInfo &info);
 	Napi::Value ref (const Napi::CallbackInfo &info);
 	Napi::Value unref (const Napi::CallbackInfo &info);
 	Napi::Value close (const Napi::CallbackInfo &info);
@@ -32,7 +33,7 @@ private:
 
 	Napi::Env _env;
 	Napi::ThreadSafeFunction _tsfn;
-	std::unique_ptr<FileCore> _core;
+	std::shared_ptr<FileCore> _core;
 	bool _closed = false;
 };
 

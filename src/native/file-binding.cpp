@@ -1,23 +1,13 @@
 #include "file.h"
 #include "byte-source.h"
-#include "feed-reader.h"
+#include "audio-feed-reader.h"
 #include "video-feed-reader.h"
-#include <map>
-#include <set>
-#include <mutex>
+#include "feed-binding.h"
+#include "env-registry.h"
+#include <algorithm>
 
 
-static std::mutex all_files_mutex;
-static std::map<napi_env, std::set<File *>> all_files;
-
-namespace {
-
-class References : public KeepAlive {
-public:
-	std::vector<Napi::Reference<Napi::Uint8Array>> refs;
-};
-
-}
+static EnvRegistry<File> all_files;
 
 static const char *
 _typeName (AVMediaType type)
@@ -44,6 +34,7 @@ File::init (Napi::Env env)
 		InstanceMethod<&File::setLoop>("setLoop"),
 		InstanceMethod<&File::attach>("attach"),
 		InstanceMethod<&File::detach>("detach"),
+		InstanceMethod<&File::attachedTracks>("attachedTracks"),
 		InstanceMethod<&File::ref>("ref"),
 		InstanceMethod<&File::unref>("unref"),
 		InstanceMethod<&File::close>("close"),
@@ -53,15 +44,8 @@ File::init (Napi::Env env)
 void
 File::closeAll (Napi::Env env)
 {
-	std::set<File *> files;
-	{
-		std::unique_lock<std::mutex> lock(all_files_mutex);
-		auto it = all_files.find(env);
-		if (it == all_files.end()) { return; }
-		files = it->second;
-		all_files.erase(it);
-	}
-	for (File *file : files) { file->_close(); }
+	for (File *file : all_files.take(env)) { file->_close(); }
+	FileCore::waitForTeardowns();
 }
 
 File::File (const Napi::CallbackInfo &info)
@@ -76,21 +60,16 @@ File::File (const Napi::CallbackInfo &info)
 	_tsfn = Napi::ThreadSafeFunction::New(env, info[1].As<Napi::Function>(), "media-decoders:file", 0, 1);
 	_tsfn.Unref(env);
 
-	{
-		std::unique_lock<std::mutex> lock(all_files_mutex);
-		all_files[env].insert(this);
-	}
+	all_files.add(env, this);
 
 	Napi::ThreadSafeFunction tsfn = _tsfn;
-	_core = std::make_unique<FileCore>(std::move(source), max_queued_bytes, [tsfn] () { tsfn.NonBlockingCall(); });
+	_core = FileCore::create(std::move(source), max_queued_bytes, [tsfn] () { tsfn.NonBlockingCall(); });
 }
 
 File::~File ()
 {
 	_close();
-	std::unique_lock<std::mutex> lock(all_files_mutex);
-	auto it = all_files.find(_env);
-	if (it != all_files.end()) { it->second.erase(this); }
+	all_files.remove(_env, this);
 }
 
 void
@@ -117,7 +96,12 @@ File::takeEvents (const Napi::CallbackInfo &info)
 	Napi::Object result = Napi::Object::New(env);
 	result.Set("open", env.Null());
 	if (events.opened) {
-		result.Set("open", events.open_error.empty() ? Napi::Value(env.Null()) : Napi::String::New(env, events.open_error));
+		if (!events.open_error.empty()) {
+			Napi::Object open = Napi::Object::New(env);
+			open.Set("message", Napi::String::New(env, events.open_error));
+			open.Set("code", Napi::Number::New(env, events.open_errno));
+			result.Set("open", open);
+		}
 		result.Set("opened", Napi::Boolean::New(env, true));
 	}
 	Napi::Array errors = Napi::Array::New(env, events.errors.size());
@@ -125,11 +109,17 @@ File::takeEvents (const Napi::CallbackInfo &info)
 		const ErrorEvent &event = events.errors[i];
 		Napi::Object error = Napi::Object::New(env);
 		error.Set("message", Napi::String::New(env, event.message));
+		error.Set("code", Napi::Number::New(env, event.code));
 		error.Set("fatal", Napi::Boolean::New(env, event.fatal));
 		error.Set("track", Napi::Number::New(env, event.track));
 		errors.Set(static_cast<uint32_t>(i), error);
 	}
 	result.Set("errors", errors);
+	Napi::Array stalls = Napi::Array::New(env, events.stalls.size());
+	for (size_t i = 0; i < events.stalls.size(); i++) {
+		stalls.Set(static_cast<uint32_t>(i), Napi::Number::New(env, events.stalls[i]));
+	}
+	result.Set("stalls", stalls);
 	return result;
 }
 
@@ -152,6 +142,9 @@ File::info (const Napi::CallbackInfo &info)
 		object.Set("type", Napi::String::New(env, _typeName(track.type)));
 		object.Set("codec", Napi::String::New(env, track.codec));
 		object.Set("decodable", Napi::Boolean::New(env, track.decodable));
+		object.Set("language", track.language.empty() ? env.Null() : Napi::Value(Napi::String::New(env, track.language)));
+		object.Set("title", track.title.empty() ? env.Null() : Napi::Value(Napi::String::New(env, track.title)));
+		object.Set("default", Napi::Boolean::New(env, track.is_default));
 		object.Set("startTime", Napi::Number::New(env, track.start_time));
 		object.Set("duration", track.duration >= 0 ? Napi::Value(Napi::Number::New(env, track.duration)) : env.Null());
 
@@ -163,7 +156,7 @@ File::info (const Napi::CallbackInfo &info)
 			object.Set("rotation", Napi::Number::New(env, track.rotation));
 			object.Set("flip", Napi::Boolean::New(env, track.flip));
 			object.Set("frameRate", track.frame_rate > 0 ? Napi::Value(Napi::Number::New(env, track.frame_rate)) : env.Null());
-			object.Set("matrix", Napi::String::New(env, track.matrix));
+			object.Set("colorMatrix", Napi::String::New(env, track.color_matrix));
 			object.Set("fullRange", Napi::Boolean::New(env, track.full_range));
 			object.Set("transfer", Napi::String::New(env, track.transfer));
 		}
@@ -176,6 +169,8 @@ File::info (const Napi::CallbackInfo &info)
 		tracks.Set(static_cast<uint32_t>(i), object);
 	}
 	result.Set("tracks", tracks);
+	result.Set("bestVideo", Napi::Number::New(env, file.best_video));
+	result.Set("bestAudio", Napi::Number::New(env, file.best_audio));
 	return result;
 }
 
@@ -211,22 +206,18 @@ File::attach (const Napi::CallbackInfo &info)
 {
 	Napi::Env env = info.Env();
 	const int index = info[0].As<Napi::Number>().Int32Value();
-	FeedView view;
-	VideoFeedView video;
-	const bool audio = feedFromValue(info[1], &view);
-	if (!audio && !videoFeedFromValue(info[1], &video)) {
-		NAPI_THROW(Napi::TypeError::New(env, "not a feed"), Napi::Value());
-	}
+	FeedRef feed = feedFromValue(info[1]);
+	if (!feed) { return env.Undefined(); }
 
-	auto references = std::make_unique<References>();
-	references->refs.push_back(Napi::Persistent(info[1].As<Napi::Uint8Array>()));
 	int64_t generation = -1;
-	const int threads = info[2].IsNumber() ? info[2].As<Napi::Number>().Int32Value() : 0;
-	const std::string error = audio
-		? _core->attach(index, view, std::move(references), &generation)
-		: _core->attachVideo(index, video, std::move(references), threads, &generation);
-	if (!error.empty()) {
-		NAPI_THROW(Napi::Error::New(env, error), Napi::Value());
+	const int max_threads = info[2].IsNumber() ? static_cast<int>(std::min(info[2].As<Napi::Number>().DoubleValue(), 1024.0)) : 1;
+	const AttachError error = feed->kind == FeedKind::Audio
+		? _core->attachAudio(index, feedAs<AudioFeedState>(feed), &generation)
+		: _core->attachVideo(index, feedAs<VideoFeedState>(feed), max_threads, &generation);
+	if (error.code) {
+		Napi::Error exception = Napi::Error::New(env, error.message);
+		exception.Set("code", Napi::String::New(env, error.code));
+		NAPI_THROW(exception, Napi::Value());
 	}
 	return Napi::Number::New(env, static_cast<double>(generation));
 }
@@ -234,12 +225,22 @@ File::attach (const Napi::CallbackInfo &info)
 Napi::Value
 File::detach (const Napi::CallbackInfo &info)
 {
-	FeedView view;
-	VideoFeedView video;
-	if (feedFromValue(info[0], &view)) { _core->detach(view.header->id); }
-	else if (videoFeedFromValue(info[0], &video)) { _core->detach(video.header->id); }
-	else { NAPI_THROW(Napi::TypeError::New(info.Env(), "not a feed"), Napi::Value()); }
+	uint64_t id = 0;
+	if (!feedIdFromValue(info[0], &id)) { return Napi::Value(); }
+	_core->detach(id);
 	return info.Env().Undefined();
+}
+
+Napi::Value
+File::attachedTracks (const Napi::CallbackInfo &info)
+{
+	Napi::Env env = info.Env();
+	const std::vector<int> tracks = _core->attachedTracks();
+	Napi::Array result = Napi::Array::New(env, tracks.size());
+	for (size_t i = 0; i < tracks.size(); i++) {
+		result.Set(static_cast<uint32_t>(i), Napi::Number::New(env, tracks[i]));
+	}
+	return result;
 }
 
 Napi::Value

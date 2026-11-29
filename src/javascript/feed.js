@@ -1,91 +1,169 @@
-const { bindings, pinned } = require('./common')
+const { bindings, pinned, codedError, ffmpegError, checkOptions, checkSignal, checkNumber, checkInteger, checkOneOf } = require('./common')
 const { Emitter } = require('./events')
 
 
-const { feedHeaderSize, videoFeedHeaderSize, feedUserSize } = bindings
-const feedSize = feedHeaderSize + feedUserSize
-const videoFeedSize = videoFeedHeaderSize + feedUserSize
-const privateFeeds = new WeakSet()
+const { feedSize, limits } = bindings
 
-const feedView = (feed) => {
-	if (!(feed instanceof SharedArrayBuffer) || (feed.byteLength !== feedSize && feed.byteLength !== videoFeedSize && !privateFeeds.has(feed))) {
-		throw new TypeError("not a feed")
+class Feed {
+	constructor (buffer) {
+		Object.defineProperty(this, 'buffer', { value: buffer, enumerable: true })
+		Object.defineProperty(this, '_file', { value: null, writable: true })
+		Object.defineProperty(this, '_track', { value: null, writable: true })
 	}
-	return new Uint8Array(feed)
+
+	get file () { return this._file }
+	get track () { return this._track }
+
+	detach () {
+		this._file?._detachFeed(this)
+	}
+
+	destroy () {
+		if (!bindings.destroyFeed(feedView(this))) { throw codedError('ERR_FEED_DESTROYED', "the feed is destroyed") }
+	}
 }
 
-const createFeed = () => {
-	const feed = new SharedArrayBuffer(feedSize)
-	bindings.initFeed(new Uint8Array(feed))
-	return feed
+class AudioFeed extends Feed {
+	get type () { return 'audio' }
+}
+
+class VideoFeed extends Feed {
+	get type () { return 'video' }
+}
+
+const feedView = (feed) => {
+	const buffer = feed instanceof SharedArrayBuffer ? feed : feed?.buffer
+	if (!(buffer instanceof SharedArrayBuffer) || buffer.byteLength !== feedSize) {
+		throw new TypeError("not a feed")
+	}
+	return new Uint8Array(buffer)
+}
+
+const checkOwnFeed = (feed) => {
+	feedView(feed)
+	if (feed instanceof Feed) { return }
+	if (feed instanceof SharedArrayBuffer) { throw new TypeError("not a feed") }
+	throw codedError('ERR_FOREIGN_FEED', "the feed was created by a different copy of @kmamal/media-decoders, so the package is installed more than once; make every package that uses it share one copy")
+}
+
+// The buffer only holds an id, and the rest of the feed lives in native memory.
+const createAudioFeed = () => {
+	const buffer = new SharedArrayBuffer(feedSize)
+	bindings.initAudioFeed(new Uint8Array(buffer))
+	return new AudioFeed(buffer)
 }
 
 const createVideoFeed = () => {
-	const feed = new SharedArrayBuffer(videoFeedSize)
-	bindings.initVideoFeed(new Uint8Array(feed))
-	return feed
+	const buffer = new SharedArrayBuffer(feedSize)
+	bindings.initVideoFeed(new Uint8Array(buffer))
+	return new VideoFeed(buffer)
 }
 
-const createPrivateFeed = () => {
-	const feed = new SharedArrayBuffer(feedHeaderSize)
-	bindings.initFeed(new Uint8Array(feed))
-	privateFeeds.add(feed)
-	return feed
+const getAudioPosition = (feed, lagFrames = 0) => {
+	checkNumber(lagFrames, "lagFrames must be a finite number", Number.isFinite)
+	return bindings.audioPosition(feedView(feed), lagFrames)
 }
 
-const createPrivateVideoFeed = () => {
-	const feed = new SharedArrayBuffer(videoFeedHeaderSize)
-	bindings.initVideoFeed(new Uint8Array(feed))
-	privateFeeds.add(feed)
-	return feed
-}
-
-const getFeedUserData = (feed) => {
-	feedView(feed)
-	const offset = feed.byteLength === videoFeedSize ? videoFeedHeaderSize : feedHeaderSize
-	return new Uint8Array(feed, offset, feedUserSize)
-}
-
-const getPosition = (feed, lagFrames = 0) => bindings.position(feedView(feed), lagFrames)
+const compareAudioPositions = (a, b) => Math.sign(a.generation - b.generation)
+	|| Math.sign(a.segment - b.segment)
+	|| Math.sign(a.time - b.time)
 
 const readRate = (options) => {
 	if (options === undefined) { return 1 }
-	if (options === null || typeof options !== 'object') { throw new TypeError("options must be an object") }
-	return options.rate ?? 1
+	checkOptions(options)
+	const { rate = 1 } = options
+	checkNumber(rate, "rate must be a positive number", (x) => Number.isFinite(x) && x > 0)
+	return rate
+}
+
+const readGain = (options) => {
+	const { gain = 1 } = options ?? {}
+	checkNumber(gain, "gain must be a finite number", Number.isFinite)
+	return gain
 }
 
 
+const readSignal = (options) => {
+	if (options === undefined) { return undefined }
+	checkOptions(options)
+	checkSignal(options.signal)
+	return options.signal
+}
+
+const checkSampleRate = (sampleRate) => {
+	checkInteger(sampleRate, "sampleRate must be an integer between 3000 and 768000", (x) => x >= 3000 && x <= 768000)
+}
+
 const readChannelCount = (value, name) => {
-	if (!Number.isInteger(value)) { throw new TypeError(`${name} must be an integer`) }
+	checkInteger(value, `${name} must be an integer between 1 and ${limits.maxAudioChannels}`, (x) => x >= 1 && x <= limits.maxAudioChannels)
 	return value
 }
 
-class NativeReader extends Emitter {
+const readChannelOptions = (channels, maxChannels) => {
+	if (channels !== undefined && maxChannels !== undefined) { throw new TypeError("channels and maxChannels can't both be set") }
+	if (channels !== undefined) { return { fixed: true, count: readChannelCount(channels, 'channels') } }
+	if (maxChannels !== undefined) { return { fixed: false, count: readChannelCount(maxChannels, 'maxChannels') } }
+	return { fixed: false, count: limits.maxAudioChannels }
+}
+
+const checkChannelArrays = (channels) => {
+	if (!Array.isArray(channels) || channels.length === 0 || !channels.every((x) => x instanceof Float32Array)) {
+		throw new TypeError("channels must be an array of Float32Arrays")
+	}
+}
+
+const readerClosedError = () => codedError('ERR_READER_CLOSED', "the reader is closed")
+
+class FeedReader extends Emitter {
 	constructor () {
 		super([ 'close' ])
 		this._waiters = []
 		this._error = null
-		this.closed = false
+		this._closed = false
+		this._closeCalled = false
 	}
 
+	get closed () { return this._closed }
+
 	get ended () { return this._native.ended }
+
+	get _seeking () { return this._native.seeking }
 
 	get error () {
 		const failure = this._native.error
 		if (!failure) { return null }
 		if (this._error?.errno !== failure.code || this._error.message !== failure.message) {
-			const error = new Error(failure.message)
-			error.fatal = true
-			error.errno = failure.code
-			this._error = error
+			this._error = ffmpegError('ERR_DECODE', failure, { fatal: true, track: null })
 		}
 		return this._error
 	}
 
-	_waitUntil (test) {
-		if (this.closed || test()) { return Promise.resolve() }
-		return new Promise((resolve) => {
-			this._waiters.push({ test, resolve })
+	_waitUntil (test, signal) {
+		if (signal?.aborted) { return Promise.reject(signal.reason) }
+		if (this.closed) { return Promise.reject(readerClosedError()) }
+		if (test()) { return Promise.resolve() }
+		return new Promise((resolve, reject) => {
+			const waiter = { test, resolve, reject }
+			if (signal) {
+				const onAbort = () => {
+					this._waiters = this._waiters.filter((x) => x !== waiter)
+					if (this._waiters.length === 0 && !this.closed) {
+						pinned.delete(this)
+						this._native.wait(false)
+					}
+					reject(signal.reason)
+				}
+				signal.addEventListener('abort', onAbort, { once: true })
+				waiter.resolve = () => {
+					signal.removeEventListener('abort', onAbort)
+					resolve()
+				}
+				waiter.reject = (error) => {
+					signal.removeEventListener('abort', onAbort)
+					reject(error)
+				}
+			}
+			this._waiters.push(waiter)
 			pinned.add(this)
 			this._native.wait(true)
 			this._check()
@@ -93,14 +171,13 @@ class NativeReader extends Emitter {
 	}
 
 	_check () {
-		if (this._waiters.length === 0) { return }
+		if (this.closed || this._waiters.length === 0) { return }
 		const waiters = this._waiters
 		this._waiters = []
 		for (const waiter of waiters) {
-			if (this.closed || waiter.test()) { waiter.resolve() }
+			if (waiter.test()) { waiter.resolve() }
 			else { this._waiters.push(waiter) }
 		}
-		if (this.closed) { return }
 		if (this._waiters.length === 0) {
 			pinned.delete(this)
 			this._native.wait(false)
@@ -111,53 +188,68 @@ class NativeReader extends Emitter {
 	}
 
 	close () {
+		if (this._closeCalled) { throw readerClosedError() }
+		this._closeCalled = true
+		this._close()
+	}
+
+	_close () {
 		if (this.closed) { return }
 		this._native.wait(false)
-		this.closed = true
+		this._closed = true
 		pinned.delete(this)
 		this._native.close()
-		this._closed()
-		this._check()
-		this._retire(() => new Error("the reader is closed"))
+		this._onClose()
+		const waiters = this._waiters
+		this._waiters = []
+		for (const waiter of waiters) { waiter.reject(readerClosedError()) }
+		this._retire(readerClosedError)
 		this._tryEmit('close', { type: 'close' })
 	}
 
-	_closed () {}
+	_onClose () {}
 }
 
-class FeedReader extends NativeReader {
+class AudioFeedReader extends FeedReader {
 	constructor (feed, options = {}) {
+		checkOptions(options)
 		const { sampleRate, channels, maxChannels, buffer = 1 } = options
-		if (!Number.isInteger(sampleRate)) { throw new TypeError("sampleRate must be an integer") }
-		if (channels !== undefined && maxChannels !== undefined) { throw new TypeError("channels and maxChannels can't both be set") }
-		const fixed = channels !== undefined
-		const count = fixed ? readChannelCount(channels, 'channels') : readChannelCount(maxChannels ?? 8, 'maxChannels')
-		if (typeof buffer !== 'number') { throw new TypeError("buffer must be a number") }
+		checkSampleRate(sampleRate)
+		const { fixed, count } = readChannelOptions(channels, channels === undefined && maxChannels === undefined ? 8 : maxChannels)
+		checkNumber(buffer, "buffer must be a positive number", (x) => Number.isFinite(x) && x > 0)
+		if (Math.max(limits.minAudioFrames, Math.ceil(buffer * sampleRate)) * count > limits.maxAudioSamples) {
+			throw new RangeError("buffer is too large")
+		}
 		super()
 		const ref = new WeakRef(this)
-		this._native = new bindings.FeedReader(feedView(feed), sampleRate, count, fixed, buffer, () => { ref.deref()?._check() })
+		this._native = new bindings.AudioFeedReader(feedView(feed), sampleRate, count, fixed, buffer, () => { ref.deref()?._check() })
 		this.sampleRate = sampleRate
 	}
 
 	get channels () { return this._native.channels }
 
 	readInto (channels, options) {
+		checkChannelArrays(channels)
 		const rate = readRate(options)
-		if (this.closed) {
-			for (const channel of channels) { channel.fill(0) }
-			return 0
-		}
-		return this._native.read(channels, rate)
+		const gain = readGain(options)
+		if (this.closed) { throw readerClosedError() }
+		return this._native.read(channels, rate, gain)
+	}
+
+	_readBlock (block, channels, entry) {
+		return this._native.readBlock(block, channels, entry)
 	}
 
 	wait (count, options) {
-		const frames = count ?? 128
+		const frames = count === undefined ? 128 : count
+		checkNumber(frames, "frames must be a non-negative number", (x) => x >= 0)
 		const rate = readRate(options)
-		return this._waitUntil(() => this._native.ready(frames, rate))
+		const signal = readSignal(options)
+		return this._waitUntil(() => this._native.ready(frames, rate), signal)
 	}
 }
 
-const createFeedReader = (feed, options) => new FeedReader(feed, options)
+const createAudioFeedReader = (feed, options) => new AudioFeedReader(feed, options)
 
 
 const FORMATS = [ 'rgba', 'yuv420p', 'gray' ]
@@ -165,25 +257,34 @@ const FORMATS = [ 'rgba', 'yuv420p', 'gray' ]
 const readPosition = (position) => {
 	if (position === null || typeof position !== 'object') { throw new TypeError("position must be an object") }
 	const { file, segment, time } = position
-	if (typeof time !== 'number' || !Number.isFinite(time)) { throw new TypeError("time must be a finite number") }
+	checkNumber(time, "time must be a finite number", Number.isFinite)
 	if (file !== undefined && typeof file !== 'number') { throw new TypeError("file must be a number") }
 	if (segment !== undefined && !Number.isInteger(segment)) { throw new TypeError("segment must be an integer") }
 	return { file, segment, time }
 }
 
 const readDimension = (value, name) => {
-	if (!Number.isInteger(value) || value <= 0) { throw new TypeError(`${name} must be a positive integer`) }
+	checkInteger(value, `${name} must be a positive integer`, (x) => x > 0)
 	return value
 }
 
-class VideoFeedReader extends NativeReader {
-	constructor (feed, options) {
-		if (options === null || typeof options !== 'object') { throw new TypeError("options must be an object") }
+const checkFrameSize = (width, height) => {
+	if ((width + 128) * (height + 128) >= 2 ** 28) { throw new RangeError("width and height are too large") }
+}
+
+const checkPoolFrames = (frames) => {
+	checkInteger(frames, `frames must be an integer between 2 and ${limits.maxVideoFrames}`, (x) => x >= 2 && x <= limits.maxVideoFrames)
+}
+
+class VideoFeedReaderBase extends FeedReader {
+	constructor (feed, options, mode) {
+		checkOptions(options)
 		const { format, frames = 4 } = options
-		if (!FORMATS.includes(format)) { throw new TypeError(`invalid format: ${format}`) }
+		checkOneOf(format, FORMATS, `invalid format: ${format}`)
 		const width = readDimension(options.width, 'width')
 		const height = readDimension(options.height, 'height')
-		if (!Number.isInteger(frames) || frames < 2) { throw new TypeError("frames must be an integer of at least 2") }
+		checkFrameSize(width, height)
+		checkPoolFrames(frames)
 		super()
 		const layout = bindings.frameLayout(format, width, height)
 		this._slots = []
@@ -193,9 +294,9 @@ class VideoFeedReader extends NativeReader {
 			this._slots.push({ buffer, planes })
 		}
 		this._leased = new Map()
-		this._current = null
+		this._released = new WeakSet()
 		const ref = new WeakRef(this)
-		this._native = new bindings.VideoFeedReader(feedView(feed), format, width, height, this._slots.map(({ buffer }) => new Uint8Array(buffer)), () => { ref.deref()?._check() })
+		this._native = new bindings.VideoFeedReader(feedView(feed), format, width, height, this._slots.map(({ buffer }) => new Uint8Array(buffer)), mode, () => { ref.deref()?._check() })
 		this.format = format
 		this.width = width
 		this.height = height
@@ -218,7 +319,7 @@ class VideoFeedReader extends NativeReader {
 		}
 		if (planes.length === 1) { frame.data = planes[0] }
 		if (this.format !== 'rgba') {
-			frame.matrix = raw.matrix
+			frame.colorMatrix = raw.colorMatrix
 			frame.fullRange = raw.fullRange
 		}
 		Object.defineProperty(frame, '_slot', { value: raw.slot })
@@ -226,10 +327,62 @@ class VideoFeedReader extends NativeReader {
 		return frame
 	}
 
-	next () {
-		if (this.closed) { return null }
-		const raw = this._native.next()
+	release (frame) {
+		if (this._released.has(frame)) { throw codedError('ERR_FRAME_RELEASED', "the frame was already released") }
+		if (!frame || this._leased.get(frame._slot) !== frame) { return }
+		this._released.add(frame)
+		this._leased.delete(frame._slot)
+		this._onRelease(frame)
+		if (this.closed) { return }
+		this._native.release(frame._slot)
+	}
+
+	_onRelease () {}
+
+	_onClose () {
+		this._leased.clear()
+	}
+}
+
+class VideoFeedReader extends VideoFeedReaderBase {
+	constructor (feed, options) {
+		super(feed, options, 'read')
+	}
+
+	_ready () { return this._native.ready() }
+
+	tryRead () {
+		if (this.closed) { throw readerClosedError() }
+		const raw = this._native.tryRead()
 		return raw ? this._frame(raw) : null
+	}
+
+	read (options) {
+		return this._read(readSignal(options))
+	}
+
+	async _read (signal) {
+		for (;;) {
+			signal?.throwIfAborted()
+			const frame = this.tryRead()
+			if (frame) { return frame }
+			const { error } = this
+			if (error) { throw error }
+			if (!this._native.attached || this.ended) { return null }
+			await this._waitUntil(() => this._ready(), signal)
+		}
+	}
+
+	wait (options) {
+		const signal = readSignal(options)
+		return this._waitUntil(() => this._ready(), signal)
+	}
+}
+
+class VideoFeedSampler extends VideoFeedReaderBase {
+	constructor (feed, options) {
+		super(feed, options, 'at')
+		this._current = null
 	}
 
 	_at (position) {
@@ -244,46 +397,55 @@ class VideoFeedReader extends NativeReader {
 
 	at (position) {
 		const parsed = readPosition(position)
-		if (this.closed) { return { frame: null, ended: false } }
+		if (this.closed) { throw readerClosedError() }
 		const { ended } = this._at(parsed)
 		return { frame: this._current, ended }
 	}
 
-	release (frame) {
-		if (!frame || this._leased.get(frame._slot) !== frame) { return }
-		this._leased.delete(frame._slot)
-		if (this._current === frame) { this._current = null }
-		if (this.closed) { return }
-		this._native.release(frame._slot)
-	}
-
-	wait (position) {
-		if (position === undefined) { return this._waitUntil(() => this._native.ready()) }
+	wait (position, options) {
 		const parsed = readPosition(position)
+		const signal = readSignal(options)
 		return this._waitUntil(() => {
 			const { ended, settled } = this._at(parsed)
 			return ended || settled || !this._native.attached || this.error !== null
-		})
+		}, signal)
 	}
 
-	_closed () {
-		this._leased.clear()
+	_onRelease (frame) {
+		if (this._current === frame) { this._current = null }
+	}
+
+	_onClose () {
+		super._onClose()
 		this._current = null
 	}
 }
 
 const createVideoFeedReader = (feed, options) => new VideoFeedReader(feed, options)
+const createVideoFeedSampler = (feed, options) => new VideoFeedSampler(feed, options)
 
 module.exports = {
+	FORMATS,
+	readerClosedError,
+	readSignal,
+	checkSampleRate,
+	readChannelOptions,
+	checkChannelArrays,
+	checkFrameSize,
+	checkPoolFrames,
 	feedView,
-	createFeed,
+	checkOwnFeed,
+	createAudioFeed,
 	createVideoFeed,
-	createPrivateFeed,
-	createPrivateVideoFeed,
-	getFeedUserData,
-	getPosition,
-	FeedReader,
-	createFeedReader,
+	Feed,
+	AudioFeed,
+	VideoFeed,
+	getAudioPosition,
+	compareAudioPositions,
+	AudioFeedReader,
+	createAudioFeedReader,
 	VideoFeedReader,
 	createVideoFeedReader,
+	VideoFeedSampler,
+	createVideoFeedSampler,
 }

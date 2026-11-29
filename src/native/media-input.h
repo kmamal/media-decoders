@@ -27,6 +27,8 @@ public:
 private:
 	static int _read (void *opaque, uint8_t *buffer, int length);
 	static int64_t _seek (void *opaque, int64_t offset, int whence);
+	int _seekBy (int index, int64_t target);
+	int _audioBefore (int64_t target);
 
 	InputSource *_input = nullptr;
 	AVIOContext *_avio = nullptr;

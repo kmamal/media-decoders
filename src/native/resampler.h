@@ -3,13 +3,6 @@
 
 #include "ffmpeg.h"
 
-struct ResampleOptions {
-	int filter_size = 192;
-	int phase_shift = 16;
-	double cutoff = 0.9;
-	bool linear_interp = true;
-};
-
 class Resampler {
 public:
 	~Resampler () { reset(); }

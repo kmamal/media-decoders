@@ -2,53 +2,8 @@ import T from '@kmamal/testing'
 import Fs from 'node:fs'
 import { Worker } from 'node:worker_threads'
 import M from '../src/javascript/index.js'
-import { root, fixture, sleep, near, multichannelWav } from './helpers/common.mjs'
-
-const readFeed = async (reader, options = {}) => {
-	const { limit = Infinity, block = 128, rate = 1, onBlock } = options
-	const channels = [ new Float32Array(block), new Float32Array(block) ]
-	const chunks = []
-	let length = 0
-	while (length < limit) {
-		const size = Math.min(block, limit - length)
-		await reader.wait(size, { rate })
-		const count = reader.readInto(channels.map((channel) => channel.subarray(0, size)), { rate })
-		if (count > 0) {
-			chunks.push(channels[0].slice(0, count))
-			length += count
-		}
-		onBlock?.(count)
-		if (reader.ended) { break }
-		if (count === 0) { await sleep(1) }
-	}
-	const result = new Float32Array(length)
-	let offset = 0
-	for (const chunk of chunks) {
-		result.set(chunk, offset)
-		offset += chunk.length
-	}
-	return result
-}
-
-const maxDifference = (a, b, offset = 0) => {
-	let max = 0
-	const length = Math.min(a.length, b.length - offset)
-	for (let i = 0; i < length; i++) { max = Math.max(max, Math.abs(a[i] - b[i + offset])) }
-	return max
-}
-
-const peak = (samples, from = 0, to = samples.length) => {
-	let max = 0
-	for (let i = from; i < to; i++) { max = Math.max(max, Math.abs(samples[i])) }
-	return max
-}
-
-const attachAudio = async (name, options) => {
-	const file = await M.open(fixture(name), options)
-	const feed = M.createFeed()
-	file.attach(feed, file.tracks.find((track) => track.type === 'audio'))
-	return { file, feed }
-}
+import { root, fixture, sleep, near, multichannelWav, brokenOpus, wav } from './helpers/common.mjs'
+import { readFeed, maxDifference, peak, attachAudio, openTwoTracks } from './helpers/audio-feed.mjs'
 
 for (const [ name, codec, sampleRate ] of [
 	[ 'sine.wav', 'pcm_s16le', 44100 ],
@@ -60,17 +15,17 @@ for (const [ name, codec, sampleRate ] of [
 ]) {
 	T.test(`feed matches decodeAudio for ${name} at ${sampleRate}`, async (t) => {
 		t.timeout(10e3)
-		if (!M.decoders.includes(codec)) { return }
+		if (!M.availableCodecs.includes(codec)) { return }
 		const expected = await M.decodeAudio(Fs.readFileSync(fixture(name)), { sampleRate })
 		const { file, feed } = await attachAudio(name)
-		const reader = M.createFeedReader(feed, { sampleRate })
+		const reader = M.createAudioFeedReader(feed, { sampleRate })
 		const samples = await readFeed(reader)
 		t.equal(reader.channels, 1)
 		t.equal(samples.length, expected.channels[0].length)
 		t.ok(maxDifference(samples, expected.channels[0]) < 1e-3)
 		t.ok(reader.ended)
 		await sleep(20)
-		const position = M.getPosition(feed)
+		const position = M.getAudioPosition(feed)
 		t.ok(position.ended)
 		t.equal(position.segment, 0)
 		t.ok(near(position.time, 1, 1e-3))
@@ -84,7 +39,7 @@ T.test("feed loops gaplessly", async (t) => {
 	const expected = await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))
 	const { file, feed } = await attachAudio('sine.wav')
 	file.setLoop(true)
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	const samples = await readFeed(reader, { limit: 44100 * 2.5 })
 	t.equal(samples.length, 44100 * 2.5)
 	const reference = expected.channels[0]
@@ -92,7 +47,7 @@ T.test("feed loops gaplessly", async (t) => {
 		const part = samples.subarray(i * 44100, (i + 1) * 44100)
 		t.equal(maxDifference(part, reference), 0)
 	}
-	const position = M.getPosition(feed)
+	const position = M.getAudioPosition(feed)
 	t.equal(position.segment, 2)
 	t.ok(near(position.time, 0.5, 0.01))
 	t.ok(!position.ended)
@@ -140,7 +95,7 @@ for (const rate of [ 1, 1.5 ]) {
 		const reference = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
 		const { file, feed } = await attachAudio('sine.wav')
 		file.setLoop(true)
-		const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 		await checkWholeBlocks(t, reader, loopedSamples(reference, rate, Math.round(44100 * 2.5 / rate)), 128, rate)
 		reader.close()
 		file.close()
@@ -158,24 +113,25 @@ T.test("feed waits for the next loop from a slow writer", async (t) => {
 		source.restart(offset)
 		for (let position = offset; position < bytes.length; position += 512) {
 			await sleep(1)
-			if (current !== generation) { return }
-			if (!source.push(position, bytes.subarray(position, position + 512))) { await source.drain() }
+			if (current !== generation || source.closed) { return }
+			if (!source.push(position, bytes.subarray(position, position + 512))) {
+				try { await source.drain() }
+				catch { return }
+			}
 		}
-		if (current === generation) { source.end() }
+		if (current === generation && !source.closed) { source.end() }
 	}
 	source = M.createByteSource({
 		size: bytes.length,
-		randomAccess: true,
-		behindLimit: 1024,
-		aheadLimit: 1024,
+		window: { ahead: 1024, behind: 1024 },
 	})
 	source.on('request', ({ offset }) => { load(offset) })
 	load(0)
 	const file = await M.open(source)
-	const feed = M.createFeed()
-	file.attach(feed, file.tracks[0])
+	const feed = M.createAudioFeed()
+	file.tracks[0].attachFeed(feed)
 	file.setLoop(true)
-	const reader = M.createFeedReader(feed, { sampleRate: 44100, buffer: 2 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100, buffer: 2 })
 	await checkWholeBlocks(t, reader, loopedSamples(reference, 1, 44100 * 2.5), 32768)
 	reader.close()
 	file.close()
@@ -184,7 +140,7 @@ T.test("feed waits for the next loop from a slow writer", async (t) => {
 T.test("feed gives one short read at a channel-count change", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('channel-change.mp3')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	const channels = [ new Float32Array(100), new Float32Array(100) ]
 	const short = []
 	let length = 0
@@ -211,7 +167,7 @@ T.test("feed stops at the end of the current loop", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
 	file.setLoop(true)
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await readFeed(reader, { limit: 44100 * 1.2 })
 	await sleep(50)
 	file.setLoop(false)
@@ -219,7 +175,7 @@ T.test("feed stops at the end of the current loop", async (t) => {
 	const rest = await readFeed(reader)
 	t.equal(rest.length, Math.round(44100 * 0.8))
 	await sleep(20)
-	const position = M.getPosition(feed)
+	const position = M.getAudioPosition(feed)
 	t.ok(position.ended)
 	t.equal(position.segment, 1)
 	t.ok(near(position.time, 1, 1e-3))
@@ -227,34 +183,43 @@ T.test("feed stops at the end of the current loop", async (t) => {
 	file.close()
 })
 
+T.test("a read across the loop boundary while the loop is turned off ends in a whole loop", async (t) => {
+	t.timeout(20e3)
+	for (let i = 0; i < 80; i++) {
+		const { file, feed } = await attachAudio('sine.wav')
+		file.setLoop(true)
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 44100, buffer: 1 })
+		const head = 22050 + (i * 50)
+		await readFeed(reader, { limit: head, block: head })
+		await sleep(30)
+		file.setLoop(false)
+		for (let j = 0; j < i * 40; j++) { Math.sqrt(j) }
+		const channels = [ new Float32Array(44100) ]
+		const total = head + reader.readInto(channels) + (await readFeed(reader)).length
+		const position = M.getAudioPosition(feed)
+		t.ok(position.ended, { i, position })
+		t.ok(near(position.time, 1, 1e-3), { i, position })
+		t.equal(total, 44100 * (position.segment + 1), { i, total, position })
+		reader.close()
+		file.close()
+	}
+})
+
 T.test("feed position follows a loop shorter than the log", async (t) => {
 	t.timeout(10e3)
 	const frames = 500
-	const wav = Buffer.alloc(44 + frames * 2)
-	wav.write('RIFF', 0)
-	wav.writeUInt32LE(36 + frames * 2, 4)
-	wav.write('WAVEfmt ', 8)
-	wav.writeUInt32LE(16, 16)
-	wav.writeUInt16LE(1, 20)
-	wav.writeUInt16LE(1, 22)
-	wav.writeUInt32LE(44100, 24)
-	wav.writeUInt32LE(88200, 28)
-	wav.writeUInt16LE(2, 32)
-	wav.writeUInt16LE(16, 34)
-	wav.write('data', 36)
-	wav.writeUInt32LE(frames * 2, 40)
-	for (let i = 0; i < frames; i++) { wav.writeInt16LE(i * 40 - 10000, 44 + i * 2) }
-	const file = await M.open(wav)
-	const feed = M.createFeed()
-	file.attach(feed, file.tracks[0])
+	const bytes = wav(44100, frames, (i) => i * 40 - 10000)
+	const file = await M.open(bytes)
+	const feed = M.createAudioFeed()
+	file.tracks[0].attachFeed(feed)
 	file.setLoop(true)
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await sleep(200)
 	for (let loop = 0; loop < 100; loop++) {
 		const samples = await readFeed(reader, { limit: frames })
 		t.equal(samples.length, frames)
 		await sleep(20)
-		const position = M.getPosition(feed)
+		const position = M.getAudioPosition(feed)
 		t.equal(position.segment, loop + 1)
 		t.equal(position.time, 0)
 	}
@@ -266,16 +231,16 @@ T.test("feed follows seeks", async (t) => {
 	t.timeout(10e3)
 	const expected = await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await readFeed(reader, { limit: 4410 })
 	for (const time of [ 0.6, 0.2, 0.9 ]) {
 		const segment = file.seek(time)
 		let samples
 		for (;;) {
 			samples = await readFeed(reader, { limit: 128 })
-			if (M.getPosition(feed).segment === segment) { break }
+			if (M.getAudioPosition(feed).segment === segment) { break }
 		}
-		const position = M.getPosition(feed)
+		const position = M.getAudioPosition(feed)
 		t.ok(near(position.time, time, 0.01), { time, position })
 		t.equal(maxDifference(samples, expected.channels[0], Math.round(time * 44100)), 0)
 	}
@@ -285,18 +250,36 @@ T.test("feed follows seeks", async (t) => {
 	file.close()
 })
 
+T.test("feed buffers a seek while the reader is idle", async (t) => {
+	t.timeout(10e3)
+	const expected = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
+	const { file, feed } = await attachAudio('sine.wav')
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100, buffer: 0.2 })
+	await readFeed(reader, { limit: 1024 })
+	await sleep(100)
+	const segment = file.seek(0.5)
+	await sleep(300)
+	const channels = [ new Float32Array(128) ]
+	const count = reader.readInto(channels)
+	t.equal(count, 128)
+	t.equal(M.getAudioPosition(feed).segment, segment)
+	t.equal(maxDifference(channels[0], expected, Math.round(0.5 * 44100)), 0)
+	reader.close()
+	file.close()
+})
+
 T.test("feed reads at a playback rate", async (t) => {
 	t.timeout(10e3)
 	const expected = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 
 	let samples = await readFeed(reader, { limit: 1024 })
 	t.equal(maxDifference(samples, expected.subarray(0, 1024)), 0)
 
 	samples = await readFeed(reader, { limit: 1024, rate: 2 })
 	t.ok(maxDifference(samples, expected.filter((_, i) => i >= 1024 && i < 3072 && i % 2 === 0)) < 1e-6)
-	t.ok(near(M.getPosition(feed).time, 3072 / 44100, 1e-9))
+	t.ok(near(M.getAudioPosition(feed).time, 3072 / 44100, 1e-9))
 
 	samples = await readFeed(reader, { limit: 100, rate: 1.5 })
 	for (let i = 0; i < 100; i++) {
@@ -307,9 +290,47 @@ T.test("feed reads at a playback rate", async (t) => {
 	}
 
 	const channels = [ new Float32Array(128) ]
-	t.throws(() => reader.readInto(channels, { rate: 0 }))
-	t.throws(() => reader.readInto(channels, { rate: NaN }))
-	t.throws(() => reader.wait(128, { rate: -1 }))
+	t.throwsWith(() => reader.readInto(channels, { rate: 0 }), (error) => { t.ok(error instanceof RangeError) })
+	t.throwsWith(() => reader.readInto(channels, { rate: NaN }), (error) => { t.ok(error instanceof RangeError) })
+	t.throwsWith(() => reader.readInto(channels, { rate: '1' }), (error) => { t.ok(error instanceof TypeError) })
+	t.throwsWith(() => reader.readInto(channels, { rate: null }), (error) => { t.ok(error instanceof TypeError) })
+	t.throwsWith(() => reader.readInto(channels, { gain: null }), (error) => { t.ok(error instanceof TypeError) })
+	t.throwsWith(() => reader.wait(128, { rate: -1 }), (error) => { t.ok(error instanceof RangeError) })
+	reader.close()
+	file.close()
+})
+
+T.test("feed applies a gain and ramps it when it changes", async (t) => {
+	t.timeout(10e3)
+	const expected = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
+	const { file, feed } = await attachAudio('sine.wav')
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+	const read = async (gain, rate = 1) => {
+		const channels = [ new Float32Array(128), new Float32Array(128) ]
+		await reader.wait(128, { rate })
+		t.equal(reader.readInto(channels, { rate, gain }), 128)
+		return channels[0]
+	}
+
+	let samples = await read(0.5)
+	for (let i = 0; i < 128; i++) { t.ok(Math.abs(samples[i] - expected[i] * 0.5) < 1e-7) }
+
+	samples = await read(0.25)
+	for (let i = 0; i < 128; i++) {
+		const gain = 0.5 + (0.25 - 0.5) * (i + 1) / 128
+		t.ok(Math.abs(samples[i] - expected[128 + i] * gain) < 1e-6)
+	}
+
+	samples = await read(0.25, 2)
+	for (let i = 0; i < 128; i++) { t.ok(Math.abs(samples[i] - expected[256 + 2 * i] * 0.25) < 1e-6) }
+
+	samples = await read(1)
+	t.ok(Math.abs(samples[127] - expected[639]) < 1e-7)
+
+	const channels = [ new Float32Array(128) ]
+	t.throwsWith(() => reader.readInto(channels, { gain: NaN }), (error) => { t.ok(error instanceof RangeError) })
+	t.throwsWith(() => reader.readInto(channels, { gain: Infinity }), (error) => { t.ok(error instanceof RangeError) })
+	t.throwsWith(() => reader.readInto(channels, { gain: '1' }), (error) => { t.ok(error instanceof TypeError) })
 	reader.close()
 	file.close()
 })
@@ -317,13 +338,14 @@ T.test("feed reads at a playback rate", async (t) => {
 T.test("feed position looks back by lagFrames", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await readFeed(reader, { limit: 4410, block: 4410 })
-	t.ok(near(M.getPosition(feed).time, 0.1, 1e-9))
-	t.ok(near(M.getPosition(feed, 2205).time, 0.05, 1e-9))
-	t.equal(M.getPosition(feed, 1e6).time, 0)
-	t.throws(() => M.getPosition(feed, NaN))
-	t.throws(() => M.getPosition(feed, -Infinity))
+	t.ok(near(M.getAudioPosition(feed).time, 0.1, 1e-9))
+	t.ok(near(M.getAudioPosition(feed, 2205).time, 0.05, 1e-9))
+	t.equal(M.getAudioPosition(feed, 1e6).time, 0)
+	t.throwsWith(() => M.getAudioPosition(feed, NaN), (error) => { t.ok(error instanceof RangeError) })
+	t.throwsWith(() => M.getAudioPosition(feed, -Infinity), (error) => { t.ok(error instanceof RangeError) })
+	t.throwsWith(() => M.getAudioPosition(feed, '1'), (error) => { t.ok(error instanceof TypeError) })
 	reader.close()
 	file.close()
 })
@@ -331,21 +353,21 @@ T.test("feed position looks back by lagFrames", async (t) => {
 T.test("feed position looks ahead by a negative lagFrames", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await readFeed(reader, { limit: 22050, block: 4410 })
-	while (!M.getPosition(feed, -1e9).ended) { await sleep(1) }
-	t.ok(near(M.getPosition(feed, -2205).time, 0.55, 1e-9))
-	t.ok(!M.getPosition(feed, -2205).ended)
-	t.ok(near(M.getPosition(feed, -1e9).time, 1, 1e-9))
-	t.ok(!M.getPosition(feed).ended)
+	while (!M.getAudioPosition(feed, -1e9).ended) { await sleep(1) }
+	t.ok(near(M.getAudioPosition(feed, -2205).time, 0.55, 1e-9))
+	t.ok(!M.getAudioPosition(feed, -2205).ended)
+	t.ok(near(M.getAudioPosition(feed, -1e9).time, 1, 1e-9))
+	t.ok(!M.getAudioPosition(feed).ended)
 
 	file.seek(0.25)
-	while (M.getPosition(feed, -441).segment !== 1) { await sleep(1) }
-	const ahead = M.getPosition(feed, -441)
+	while (M.getAudioPosition(feed, -441).segment !== 1) { await sleep(1) }
+	const ahead = M.getAudioPosition(feed, -441)
 	t.equal(ahead.file, file.id)
 	t.ok(near(ahead.time, 0.26, 1e-3))
-	t.equal(M.getPosition(feed).segment, 0)
-	t.ok(near(M.getPosition(feed).time, 0.5, 1e-9))
+	t.equal(M.getAudioPosition(feed).segment, 0)
+	t.ok(near(M.getAudioPosition(feed).time, 0.5, 1e-9))
 	reader.close()
 	file.close()
 })
@@ -356,40 +378,19 @@ T.test("feed position names the file", async (t) => {
 	const other = await M.open(fixture('sine.wav'))
 	t.equal(typeof file.id, 'number')
 	t.ok(file.id !== other.id)
-	t.equal(M.getPosition(feed).file, -1)
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	t.equal(M.getAudioPosition(feed).file, -1)
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await readFeed(reader, { limit: 1024 })
-	t.equal(M.getPosition(feed).file, file.id)
-	file.detach(feed)
-	other.attach(feed, other.tracks[0])
-	t.equal(M.getPosition(feed).file, file.id)
+	t.equal(M.getAudioPosition(feed).file, file.id)
+	feed.detach()
+	other.tracks[0].attachFeed(feed)
+	t.equal(M.getAudioPosition(feed).file, file.id)
 	await readFeed(reader, { limit: 1024 })
-	t.equal(M.getPosition(feed).file, other.id)
+	t.equal(M.getAudioPosition(feed).file, other.id)
 	file.close()
 	t.equal(file.id, other.id - 1)
 	reader.close()
 	other.close()
-})
-
-T.test("the feed's user data is left alone", async (t) => {
-	t.timeout(10e3)
-	const feed = M.createFeed()
-	const data = M.getFeedUserData(feed)
-	t.equal(data.length, 256)
-	t.ok(data.buffer === feed)
-	t.ok(data.every((x) => x === 0))
-	data.fill(0xab)
-	const file = await M.open(fixture('sine.wav'))
-	file.setLoop(true)
-	file.attach(feed, file.tracks[0])
-	const reader = M.createFeedReader(feed, { sampleRate: 48000 })
-	await readFeed(reader, { limit: 44100 * 1.5, block: 4096 })
-	file.seek(0.5)
-	await readFeed(reader, { limit: 4096 })
-	reader.close()
-	file.close()
-	t.ok(data.every((x) => x === 0xab))
-	t.throws(() => M.getFeedUserData(new SharedArrayBuffer(16)))
 })
 
 T.test("feed reader on a worker thread", async (t) => {
@@ -398,7 +399,7 @@ T.test("feed reader on a worker thread", async (t) => {
 	const worker = new Worker(`
 		const { parentPort, workerData } = require('node:worker_threads')
 		const M = require(workerData.module)
-		const reader = M.createFeedReader(workerData.feed, { sampleRate: 48000 })
+		const reader = M.createAudioFeedReader(workerData.feed, { sampleRate: 48000 })
 		const channels = [ new Float32Array(128) ]
 		let length = 0
 		const step = async () => {
@@ -411,7 +412,7 @@ T.test("feed reader on a worker thread", async (t) => {
 			parentPort.postMessage(length)
 		}
 		step()
-	`, { eval: true, workerData: { feed, module: `${root}/src/javascript/index.js` } })
+	`, { eval: true, workerData: { feed: feed.buffer, module: `${root}/src/javascript/index.js` } })
 	const length = await new Promise((resolve, reject) => {
 		worker.once('message', resolve)
 		worker.once('error', reject)
@@ -421,14 +422,43 @@ T.test("feed reader on a worker thread", async (t) => {
 	file.close()
 })
 
+T.test("feed readInto fills arrays of different lengths", async (t) => {
+	t.timeout(10e3)
+	for (const lengths of [ [ 100, 50 ], [ 50, 100 ], [ 100, 200, 30 ] ]) {
+		const { file, feed } = await attachAudio('sine.wav')
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+		await reader.wait(1000)
+		const channels = lengths.map((length) => new Float32Array(length).fill(9))
+		const frames = reader.readInto(channels)
+		t.equal(frames, Math.min(...lengths), { lengths })
+		t.ok(channels[0].subarray(1, frames).some((x) => x !== 0), { lengths })
+		t.ok(channels[0].subarray(frames).every((x) => x === 0), { lengths })
+		t.ok(channels.slice(1).every((channel) => channel.every((x) => x === 0)), { lengths })
+		reader.close()
+		file.close()
+	}
+})
+
+T.test("a closed feed reader throws", async (t) => {
+	t.timeout(10e3)
+	const { file, feed } = await attachAudio('sine.wav')
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+	await reader.wait(1000)
+	reader.close()
+	t.throwsWith(() => reader.readInto([ new Float32Array(100), new Float32Array(100) ]), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	await t.throwsWithAsync(() => reader.wait(1), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	t.throwsWith(() => reader.on('close', () => {}), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	file.close()
+})
+
 T.test("feed allows one reader at a time", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
-	t.throws(() => M.createFeedReader(feed, { sampleRate: 44100 }))
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+	t.throws(() => M.createAudioFeedReader(feed, { sampleRate: 44100 }))
 	await readFeed(reader, { limit: 4410 })
 	reader.close()
-	const second = M.createFeedReader(feed, { sampleRate: 44100 })
+	const second = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	const samples = await readFeed(second)
 	t.equal(samples.length, 44100 - 4410)
 	second.close()
@@ -438,13 +468,13 @@ T.test("feed allows one reader at a time", async (t) => {
 T.test("feed reopens at a new segment when the rate changes", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await readFeed(reader, { limit: 22050 })
 	reader.close()
-	const second = M.createFeedReader(feed, { sampleRate: 48000 })
+	const second = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	const first = await readFeed(second, { limit: 128 })
 	t.equal(first.length, 128)
-	const position = M.getPosition(feed)
+	const position = M.getAudioPosition(feed)
 	t.equal(position.segment, 1)
 	t.ok(near(position.time, 0.5, 5e-3))
 	const rest = await readFeed(second)
@@ -457,12 +487,12 @@ T.test("feed reopens at a new segment at the same rate", async (t) => {
 	t.timeout(10e3)
 	const expected = await M.decodeAudio(fixture('sine.wav'))
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	const head = await readFeed(reader, { limit: 22050 })
 	reader.close()
-	const second = M.createFeedReader(feed, { sampleRate: 44100 })
+	const second = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	const tail = await readFeed(second)
-	t.equal(M.getPosition(feed).segment, 1)
+	t.equal(M.getAudioPosition(feed).segment, 1)
 	t.equal(head.length + tail.length, 44100)
 	t.ok(maxDifference(head, expected.channels[0]) < 1e-6)
 	t.ok(maxDifference(tail, expected.channels[0], head.length) < 1e-6)
@@ -476,7 +506,7 @@ T.test("feed keeps working after a reader dies with its worker", async (t) => {
 	const worker = new Worker(`
 		const { parentPort, workerData } = require('node:worker_threads')
 		const M = require(workerData.module)
-		const reader = M.createFeedReader(workerData.feed, { sampleRate: 44100 })
+		const reader = M.createAudioFeedReader(workerData.feed, { sampleRate: 44100 })
 		const channels = [ new Float32Array(128) ]
 		const step = async () => {
 			let length = 0
@@ -488,13 +518,13 @@ T.test("feed keeps working after a reader dies with its worker", async (t) => {
 			setInterval(() => {}, 1000)
 		}
 		step()
-	`, { eval: true, workerData: { feed, module: `${root}/src/javascript/index.js` } })
+	`, { eval: true, workerData: { feed: feed.buffer, module: `${root}/src/javascript/index.js` } })
 	const consumed = await new Promise((resolve, reject) => {
 		worker.once('message', resolve)
 		worker.once('error', reject)
 	})
 	await worker.terminate()
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	const samples = await readFeed(reader)
 	t.equal(samples.length + consumed, 44100)
 	reader.close()
@@ -504,43 +534,55 @@ T.test("feed keeps working after a reader dies with its worker", async (t) => {
 T.test("each attach starts a new generation of the feed", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	t.equal(M.getPosition(feed).generation, -1)
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	t.equal(M.getAudioPosition(feed).generation, -1)
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	file.seek(0.5)
 	await readFeed(reader, { limit: 1024 })
-	const first = M.getPosition(feed)
+	const first = M.getAudioPosition(feed)
 	t.equal(first.generation, 1)
 	t.equal(first.segment, 1)
 	file.close()
 
 	const second = await M.open(fixture('sine.wav'))
-	t.equal(second.attach(feed, second.tracks[0]), 2)
-	const stale = M.getPosition(feed)
+	t.equal(second.tracks[0].attachFeed(feed), 2)
+	const stale = M.getAudioPosition(feed)
 	t.equal(stale.generation, 1)
 	t.equal(stale.segment, 1)
 	await readFeed(reader, { limit: 1024 })
-	const fresh = M.getPosition(feed)
+	const fresh = M.getAudioPosition(feed)
 	t.equal(fresh.generation, 2)
 	t.equal(fresh.segment, 0)
 	t.ok(fresh.time < first.time)
-	second.detach(feed)
-	t.equal(second.attach(feed, second.tracks[0]), 3)
+	feed.detach()
+	t.equal(second.tracks[0].attachFeed(feed), 3)
 	reader.close()
 	second.close()
+})
+
+T.test("compareAudioPositions orders positions by generation, segment and time", (t) => {
+	const position = (generation, segment, time) => ({ file: 1, generation, segment, time, ended: false })
+	const none = position(-1, -1, 0)
+	const ordered = [ none, position(1, 0, 0.5), position(1, 1, 0.1), position(1, 1, 0.2), position(2, 0, 0) ]
+	for (let i = 0; i < ordered.length; i++) {
+		for (let j = 0; j < ordered.length; j++) {
+			t.equal({ i, j, order: M.compareAudioPositions(ordered[i], ordered[j]) }, { i, j, order: Math.sign(i - j) })
+		}
+	}
+	t.equal(M.compareAudioPositions(position(1, 1, 0.2), { ...position(1, 1, 0.2), file: 2, ended: true }), 0)
 })
 
 T.test("feed writes silence for files without audio", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('vp9.webm'))
-	const feed = M.createFeed()
-	file.attach(feed)
-	const reader = M.createFeedReader(feed, { sampleRate: 48000 })
+	const feed = M.createAudioFeed()
+	file.attachSilentFeed(feed)
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	const samples = await readFeed(reader)
 	t.equal(reader.channels, 1)
 	t.equal(samples.length, Math.round(file.duration * 48000))
 	t.equal(peak(samples), 0)
 	await sleep(20)
-	t.ok(M.getPosition(feed).ended)
+	t.ok(M.getAudioPosition(feed).ended)
 	reader.close()
 	file.close()
 })
@@ -556,7 +598,7 @@ T.test("feed pads short audio to the video duration", async (t) => {
 			video.release(frame)
 		}
 	})()
-	const reader = M.createFeedReader(feed, { sampleRate: 48000 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	const samples = await readFeed(reader)
 	await frames
 	t.ok(near(samples.length / 48000, file.duration, 0.01))
@@ -570,7 +612,7 @@ for (const before of [ 24000, 48000 ]) {
 	T.test(`feed pads drained audio when video is enabled after ${before} frames`, async (t) => {
 		t.timeout(10e3)
 		const { file, feed } = await attachAudio('short-audio.webm')
-		const reader = M.createFeedReader(feed, { sampleRate: 48000 })
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 		const head = await readFeed(reader, { limit: before })
 		await sleep(50)
 		t.equal(reader.ended, before === 48000)
@@ -596,7 +638,7 @@ for (const before of [ 24000, 48000 ]) {
 T.test("feed fills a late audio start with silence", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('late-audio.mkv')
-	const reader = M.createFeedReader(feed, { sampleRate: 48000 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	const samples = await readFeed(reader)
 	t.equal(samples.length, 48000)
 	t.equal(peak(samples, 0, 12000), 0)
@@ -633,9 +675,9 @@ T.test("feed mixes tracks with more than maxChannels down", async (t) => {
 	const expected = await M.decodeAudio(bytes)
 	for (const [ maxChannels, count ] of [ [ undefined, 8 ], [ 2, 2 ], [ 12, 10 ] ]) {
 		const file = await M.open(bytes)
-		const feed = M.createFeed()
-		file.attach(feed, file.tracks[0])
-		const reader = M.createFeedReader(feed, { sampleRate: 48000, maxChannels })
+		const feed = M.createAudioFeed()
+		file.tracks[0].attachFeed(feed)
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 48000, maxChannels })
 		const { channels } = await readChannels(reader, 12)
 		t.equal(reader.channels, count)
 		t.equal(channels[0].length, 48000)
@@ -656,7 +698,7 @@ T.test("feed mixes every track to a fixed channel count", async (t) => {
 	const mono = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
 	{
 		const { file, feed } = await attachAudio('sine.wav')
-		const reader = M.createFeedReader(feed, { sampleRate: 44100, channels: 2 })
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 44100, channels: 2 })
 		const { channels } = await readChannels(reader, 2)
 		t.equal(reader.channels, 2)
 		t.equal(channels[0].length, mono.length)
@@ -667,7 +709,7 @@ T.test("feed mixes every track to a fixed channel count", async (t) => {
 	}
 	{
 		const { file, feed } = await attachAudio('stereo-f32.wav')
-		const reader = M.createFeedReader(feed, { sampleRate: 48000, channels: 1 })
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 48000, channels: 1 })
 		const { channels } = await readChannels(reader, 2)
 		t.equal(reader.channels, 1)
 		t.ok(peak(channels[0]) > 0.1)
@@ -677,7 +719,7 @@ T.test("feed mixes every track to a fixed channel count", async (t) => {
 	}
 	{
 		const { file, feed } = await attachAudio('channel-change.mp3')
-		const reader = M.createFeedReader(feed, { sampleRate: 44100, channels: 2 })
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 44100, channels: 2 })
 		const { counts } = await readChannels(reader, 2, 100)
 		t.equal(counts.slice(0, -1).filter(({ read }) => read > 0 && read < 100).length, 0)
 		t.ok(counts.every(({ read, channels }) => read === 0 || channels === 2))
@@ -686,9 +728,9 @@ T.test("feed mixes every track to a fixed channel count", async (t) => {
 	}
 	{
 		const file = await M.open(fixture('vp9.webm'))
-		const feed = M.createFeed()
-		file.attach(feed)
-		const reader = M.createFeedReader(feed, { sampleRate: 48000, channels: 2 })
+		const feed = M.createAudioFeed()
+		file.attachSilentFeed(feed)
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 48000, channels: 2 })
 		const { channels } = await readChannels(reader, 2)
 		t.equal(reader.channels, 2)
 		t.equal(channels[0].length, Math.round(file.duration * 48000))
@@ -701,7 +743,7 @@ T.test("feed sizes its ring from buffer", async (t) => {
 	t.timeout(10e3)
 	const expected = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100, buffer: 0.01 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100, buffer: 0.01 })
 	const samples = await readFeed(reader, { block: 4096 })
 	t.equal(samples.length, expected.length)
 	t.equal(maxDifference(samples, expected), 0)
@@ -710,30 +752,82 @@ T.test("feed sizes its ring from buffer", async (t) => {
 })
 
 T.test("feed rejects bad arguments", (t) => {
-	t.throws(() => M.createFeedReader(new SharedArrayBuffer(16), { sampleRate: 48000 }))
-	t.throws(() => M.createFeedReader(M.createFeed(), { sampleRate: 100 }))
-	t.throws(() => M.createFeedReader(M.createFeed(), {}))
-	t.throws(() => M.createFeedReader(M.createFeed(), { sampleRate: 48000, channels: 2, maxChannels: 2 }))
+	t.throws(() => M.createAudioFeedReader(new SharedArrayBuffer(16), { sampleRate: 48000 }))
+	t.throws(() => M.createAudioFeedReader(M.createAudioFeed(), { sampleRate: 100 }))
+	t.throws(() => M.createAudioFeedReader(M.createAudioFeed(), {}))
+	t.throws(() => M.createAudioFeedReader(M.createAudioFeed(), { sampleRate: 48000, channels: 2, maxChannels: 2 }))
 	for (const channels of [ 0, 1.5, 513, '2' ]) {
-		t.throws(() => M.createFeedReader(M.createFeed(), { sampleRate: 48000, channels }))
-		t.throws(() => M.createFeedReader(M.createFeed(), { sampleRate: 48000, maxChannels: channels }))
+		t.throws(() => M.createAudioFeedReader(M.createAudioFeed(), { sampleRate: 48000, channels }))
+		t.throws(() => M.createAudioFeedReader(M.createAudioFeed(), { sampleRate: 48000, maxChannels: channels }))
 	}
 	for (const buffer of [ 0, -1, NaN, Infinity, '1', 1e6 ]) {
-		t.throws(() => M.createFeedReader(M.createFeed(), { sampleRate: 48000, buffer }))
+		t.throws(() => M.createAudioFeedReader(M.createAudioFeed(), { sampleRate: 48000, buffer }))
 	}
-	t.throws(() => M.getPosition(new ArrayBuffer(16)))
+	t.throws(() => M.getAudioPosition(new ArrayBuffer(16)))
+	const feed = M.createAudioFeed()
+	const create = (options) => M.createAudioFeedReader(feed, { sampleRate: 48000, ...options })
+	for (const [ options, type, message ] of [
+		[ { sampleRate: 1e6 }, RangeError, "sampleRate must be an integer between 3000 and 768000" ],
+		[ { channels: 513 }, RangeError, "channels must be an integer between 1 and 512" ],
+		[ { maxChannels: 0 }, RangeError, "maxChannels must be an integer between 1 and 512" ],
+		[ { maxChannels: null }, TypeError, "maxChannels must be an integer between 1 and 512" ],
+		[ { sampleRate: null }, TypeError, "sampleRate must be an integer between 3000 and 768000" ],
+		[ { buffer: '1' }, TypeError, "buffer must be a positive number" ],
+		[ { buffer: 0 }, RangeError, "buffer must be a positive number" ],
+		[ { channels: 512, buffer: 20 }, RangeError, "buffer is too large" ],
+	]) {
+		t.throwsWith(() => create(options), (error) => { t.equal({ options, name: error.name, message: error.message }, { options, name: type.name, message }) })
+	}
+	const reader = create({ channels: 2 })
+	for (const channels of [ new Float32Array(4), [ new Float32Array(4), [] ], [], 'x' ]) {
+		t.throwsWith(() => reader.readInto(channels), (error) => { t.equal({ name: error.name, message: error.message }, { name: 'TypeError', message: "channels must be an array of Float32Arrays" }) })
+	}
+	for (const [ frames, type ] of [ [ -1, RangeError ], [ NaN, RangeError ], [ '1', TypeError ] ]) {
+		t.throwsWith(() => reader.wait(frames), (error) => { t.equal({ frames, name: error.name, message: error.message }, { frames, name: type.name, message: "frames must be a non-negative number" }) })
+	}
+	t.throwsWith(() => reader.wait(128, { signal: {} }), (error) => { t.ok(error instanceof TypeError) })
+	t.throwsWith(() => reader.wait(0, { signal: null }), (error) => { t.equal({ name: error.name, message: error.message }, { name: 'TypeError', message: "signal must be an AbortSignal" }) })
+	t.throwsWith(() => reader.wait(null), (error) => { t.ok(error instanceof TypeError) })
+	reader.wait(0)
+	reader.close()
+	feed.destroy()
+})
+
+T.test("feed reader wait can be aborted", async (t) => {
+	t.timeout(10e3)
+	const reason = new Error("stop")
+	const bytes = Fs.readFileSync(fixture('short-audio.webm'))
+	const half = bytes.length >> 1
+	const source = M.createByteSource({ size: bytes.length })
+	source.push(0, bytes.subarray(0, half))
+	const file = await M.open(source)
+	const feed = M.createAudioFeed()
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000, channels: 1, buffer: 3 })
+	file.tracks.find((x) => x.type === 'audio').attachFeed(feed)
+	await t.throwsWithAsync(() => reader.wait(128, { signal: AbortSignal.abort(reason) }), (error) => { t.equal(error, reason) })
+	const controller = new AbortController()
+	const waiting = reader.wait(96000, { signal: controller.signal })
+	await sleep(50)
+	controller.abort(reason)
+	await t.throwsWithAsync(() => waiting, (error) => { t.equal(error, reason) })
+	source.push(half, bytes.subarray(half))
+	source.end()
+	await reader.wait(96000, { signal: new AbortController().signal })
+	t.ok(reader.readInto([ new Float32Array(96000) ]) > 0)
+	reader.close()
+	file.close()
 })
 
 T.test("feed reports the new segment after a seek to the end", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await readFeed(reader, { limit: 4410 })
 	const segment = file.seek(file.duration)
 	let position
 	for (let i = 0; i < 1000; i++) {
 		await readFeed(reader, { limit: 128 })
-		position = M.getPosition(feed)
+		position = M.getAudioPosition(feed)
 		if (position.segment === segment) { break }
 		await sleep(1)
 	}
@@ -744,22 +838,42 @@ T.test("feed reports the new segment after a seek to the end", async (t) => {
 	file.close()
 })
 
-const openTwoTracks = async () => {
-	const file = await M.open(fixture('two-audio.mov'))
-	const tracks = file.tracks.filter((track) => track.type === 'audio')
-	return { file, tracks }
-}
+T.test("a seek behind a pending forward seek plays the sound at its target", async (t) => {
+	t.timeout(20e3)
+	const bytes = multichannelWav(8000, 600, 1)
+	for (const delay of [ 0, 1, 2, 5, 10 ]) {
+		const file = await M.open(bytes)
+		const feed = M.createAudioFeed()
+		file.tracks[0].attachFeed(feed)
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 8000, buffer: 0.006 })
+		await readFeed(reader, { limit: 128 })
+		file.seek(590)
+		await sleep(delay)
+		const segment = file.seek(5)
+		let samples
+		for (;;) {
+			samples = await readFeed(reader, { limit: 128 })
+			if (M.getAudioPosition(feed).segment === segment) { break }
+		}
+		const start = Math.round(M.getAudioPosition(feed).time * 8000) - samples.length
+		let worst = 0
+		for (let i = 0; i < samples.length; i++) { worst = Math.max(worst, Math.abs(samples[i] - Math.round(1000 * Math.sin((start + i) / 10)) / 32768)) }
+		t.ok(worst < 1e-4, { delay, start, worst })
+		reader.close()
+		file.close()
+	}
+})
 
 T.test("two feeds play two audio tracks of one file", async (t) => {
 	t.timeout(10e3)
 	const expected = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
 	const { file, tracks } = await openTwoTracks()
 	const feeds = tracks.map((track) => {
-		const feed = M.createFeed()
-		file.attach(feed, track)
+		const feed = M.createAudioFeed()
+		track.attachFeed(feed)
 		return feed
 	})
-	const readers = feeds.map((feed) => M.createFeedReader(feed, { sampleRate: 44100 }))
+	const readers = feeds.map((feed) => M.createAudioFeedReader(feed, { sampleRate: 44100 }))
 	const [ first, second ] = await Promise.all(readers.map((reader) => readFeed(reader)))
 	t.equal(first.length, 44100)
 	t.equal(second.length, 44100)
@@ -767,7 +881,7 @@ T.test("two feeds play two audio tracks of one file", async (t) => {
 	t.ok(maxDifference(second, expected.map((x) => -x)) < 1e-3)
 	await sleep(20)
 	for (const feed of feeds) {
-		const position = M.getPosition(feed)
+		const position = M.getAudioPosition(feed)
 		t.ok(position.ended)
 		t.equal(position.segment, 0)
 	}
@@ -779,11 +893,11 @@ T.test("two feeds follow a seek and a loop together", async (t) => {
 	t.timeout(10e3)
 	const { file, tracks } = await openTwoTracks()
 	const feeds = tracks.map((track) => {
-		const feed = M.createFeed()
-		file.attach(feed, track)
+		const feed = M.createAudioFeed()
+		track.attachFeed(feed)
 		return feed
 	})
-	const readers = feeds.map((feed) => M.createFeedReader(feed, { sampleRate: 44100 }))
+	const readers = feeds.map((feed) => M.createAudioFeedReader(feed, { sampleRate: 44100 }))
 	await Promise.all(readers.map((reader) => readFeed(reader, { limit: 4410 })))
 	const segment = file.seek(0.5)
 	file.setLoop(true)
@@ -792,7 +906,7 @@ T.test("two feeds follow a seek and a loop together", async (t) => {
 	for (const part of parts) { t.equal(part.length, 44100) }
 	await sleep(20)
 	for (const feed of feeds) {
-		const position = M.getPosition(feed)
+		const position = M.getAudioPosition(feed)
 		t.equal(position.segment, segment + 1)
 		t.ok(near(position.time, 0.5, 0.01), position)
 	}
@@ -804,55 +918,12 @@ T.test("two feeds follow a seek and a loop together", async (t) => {
 	file.close()
 })
 
-T.test("a detached feed can be attached to another track", async (t) => {
-	t.timeout(10e3)
-	const expected = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
-	const { file, tracks } = await openTwoTracks()
-	const feed = M.createFeed()
-	file.attach(feed, tracks[0])
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
-	const before = await readFeed(reader, { limit: 22050 })
-	t.ok(maxDifference(before, expected) < 1e-3)
-	file.detach(feed)
-	file.attach(feed, tracks[1])
-	const after = await readFeed(reader)
-	t.equal(after.length, 22050)
-	t.ok(maxDifference(after, expected.map((x) => -x), 22050) < 1e-3)
-	await sleep(20)
-	const position = M.getPosition(feed)
-	t.ok(position.ended)
-	t.equal(position.segment, 1)
-	t.ok(near(position.time, 1, 1e-3))
-	reader.close()
-	file.close()
-})
-
-T.test("detaching a feed wakes its reader and frees the track", async (t) => {
-	t.timeout(10e3)
-	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
-	await readFeed(reader, { limit: 4410 })
-	await sleep(50)
-	const pending = reader.wait(44100 * 10)
-	file.detach(feed)
-	await pending
-	t.ok(!reader.ended)
-	t.equal(reader.readInto([ new Float32Array(128) ]), 0)
-	const track = file.tracks.find((x) => x.type === 'audio')
-	const audio = track.createReader()
-	const block = await audio.readChannels(0.1)
-	t.ok(near(block.timestamp, 0.1, 1e-3), block)
-	audio.close()
-	reader.close()
-	file.close()
-})
-
 T.test("a feed without a track can share a file with a track feed", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	const silent = M.createFeed()
-	file.attach(silent)
-	const readers = [ feed, silent ].map((x) => M.createFeedReader(x, { sampleRate: 44100 }))
+	const silent = M.createAudioFeed()
+	file.attachSilentFeed(silent)
+	const readers = [ feed, silent ].map((x) => M.createAudioFeedReader(x, { sampleRate: 44100 }))
 	const [ sound, silence ] = await Promise.all(readers.map((reader) => readFeed(reader)))
 	t.equal(sound.length, 44100)
 	t.equal(silence.length, 44100)
@@ -872,9 +943,9 @@ T.test("a feed without a track attached mid-play starts at the current time", as
 		video.release(frame)
 		if (timestamp >= 0.5) { break }
 	}
-	const feed = M.createFeed()
-	file.attach(feed)
-	const reader = M.createFeedReader(feed, { sampleRate: 48000 })
+	const feed = M.createAudioFeed()
+	file.attachSilentFeed(feed)
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	await reader.wait(128)
 	const frames = (async () => {
 		for (;;) {
@@ -894,13 +965,13 @@ T.test("a feed without a track attached mid-play starts at the current time", as
 T.test("a track feed attached after a feed without a track starts at the current time", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('sine.wav'))
-	const silent = M.createFeed()
-	file.attach(silent)
-	const silence = M.createFeedReader(silent, { sampleRate: 44100 })
+	const silent = M.createAudioFeed()
+	file.attachSilentFeed(silent)
+	const silence = M.createAudioFeedReader(silent, { sampleRate: 44100 })
 	await readFeed(silence, { limit: 22050 })
-	const feed = M.createFeed()
-	file.attach(feed, file.tracks.find((track) => track.type === 'audio'))
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const feed = M.createAudioFeed()
+	file.tracks.find((track) => track.type === 'audio').attachFeed(feed)
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	await reader.wait(128)
 	const [ sound ] = await Promise.all([ readFeed(reader), readFeed(silence) ])
 	t.ok(sound.length > 0.4 * 44100 && sound.length < 0.6 * 44100, sound.length)
@@ -913,16 +984,16 @@ T.test("a feed detached right after a seek resumes at the seek target", async (t
 	t.timeout(10e3)
 	const file = await M.open(fixture('sine.wav'))
 	const track = file.tracks.find((x) => x.type === 'audio')
-	const first = M.createFeed()
-	file.attach(first, track)
-	const firstReader = M.createFeedReader(first, { sampleRate: 44100 })
+	const first = M.createAudioFeed()
+	track.attachFeed(first)
+	const firstReader = M.createAudioFeedReader(first, { sampleRate: 44100 })
 	await readFeed(firstReader, { limit: 33075 })
 	file.seek(0.1)
-	file.detach(first)
+	first.detach()
 	firstReader.close()
-	const second = M.createFeed()
-	file.attach(second, track)
-	const reader = M.createFeedReader(second, { sampleRate: 44100 })
+	const second = M.createAudioFeed()
+	track.attachFeed(second)
+	const reader = M.createAudioFeedReader(second, { sampleRate: 44100 })
 	const samples = await readFeed(reader)
 	t.ok(samples.length > 0.85 * 44100 && samples.length < 0.95 * 44100, samples.length)
 	reader.close()
@@ -932,12 +1003,12 @@ T.test("a feed detached right after a seek resumes at the seek target", async (t
 T.test("a video track enabled right after a seek starts at the seek target", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('late-audio.mkv'))
-	const feed = M.createFeed()
-	file.attach(feed, file.tracks.find((x) => x.type === 'audio'))
-	const reader = M.createFeedReader(feed, { sampleRate: 48000 })
+	const feed = M.createAudioFeed()
+	file.tracks.find((x) => x.type === 'audio').attachFeed(feed)
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	await readFeed(reader, { limit: 36000 })
 	file.seek(0.1)
-	while (reader._native.seeking) { await sleep(1) }
+	while (reader._seeking) { await sleep(1) }
 	const video = file.tracks.find((x) => x.type === 'video').createReader({ format: 'gray' })
 	const frame = await video.read()
 	t.ok(near(frame.timestamp, 0.1, 0.05), frame.timestamp)
@@ -947,34 +1018,29 @@ T.test("a video track enabled right after a seek starts at the seek target", asy
 	file.close()
 })
 
-const brokenOpus = () => {
-	const bytes = Fs.readFileSync(fixture('short-audio.webm'))
-	bytes[bytes.indexOf('OpusHead') + 18] = 255
-	return bytes
-}
-
 T.test("feed reader reports the failure of its track", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(brokenOpus())
 	const errors = []
 	file.on('decodeError', ({ error }) => { errors.push(error) })
-	const feed = M.createFeed()
-	file.attach(feed, file.tracks.find((x) => x.type === 'audio'))
-	const reader = M.createFeedReader(feed, { sampleRate: 48000 })
+	const feed = M.createAudioFeed()
+	file.tracks.find((x) => x.type === 'audio').attachFeed(feed)
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	await reader.wait(128)
 	t.ok(reader.ended)
 	const { error } = reader
 	t.ok(error instanceof Error)
 	t.equal(error.fatal, true)
 	t.ok(Number.isInteger(error.errno) && error.errno < 0, error.errno)
+	t.equal(error.code, 'ERR_DECODE')
 	t.equal(reader.error, error)
 	await sleep(10)
 	t.equal(errors.length, 1)
 	t.equal(error.message, errors[0].message)
 	t.notEqual(error, errors[0])
-	file.detach(feed)
+	feed.detach()
 	const other = await M.open(fixture('sine.wav'))
-	other.attach(feed, other.tracks[0])
+	other.tracks[0].attachFeed(feed)
 	t.equal(reader.error, null)
 	t.equal((await readFeed(reader)).length, 48000)
 	t.equal(reader.error, null)
@@ -990,13 +1056,13 @@ T.test("feed reader on a worker thread sees a failing source", async (t) => {
 	source.push(0, bytes.subarray(0, bytes.length >> 1))
 	const file = await M.open(source)
 	file.on('decodeError', () => {})
-	const feed = M.createFeed()
-	file.attach(feed, file.tracks.find((x) => x.type === 'audio'))
+	const feed = M.createAudioFeed()
+	file.tracks.find((x) => x.type === 'audio').attachFeed(feed)
 	source.fail("network down")
 	const worker = new Worker(`
 		const { parentPort, workerData } = require('node:worker_threads')
 		const M = require(workerData.module)
-		const reader = M.createFeedReader(workerData.feed, { sampleRate: 48000 })
+		const reader = M.createAudioFeedReader(workerData.feed, { sampleRate: 48000 })
 		const channels = [ new Float32Array(128) ]
 		const step = async () => {
 			let length = 0
@@ -1010,7 +1076,7 @@ T.test("feed reader on a worker thread sees a failing source", async (t) => {
 			parentPort.postMessage({ length, message, errno, fatal })
 		}
 		step()
-	`, { eval: true, workerData: { feed, module: `${root}/src/javascript/index.js` } })
+	`, { eval: true, workerData: { feed: feed.buffer, module: `${root}/src/javascript/index.js` } })
 	const result = await new Promise((resolve, reject) => {
 		worker.once('message', resolve)
 		worker.once('error', reject)
@@ -1026,7 +1092,7 @@ T.test("feed reader on a worker thread sees a failing source", async (t) => {
 T.test("feed does not end while a loop is pending", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('sine.wav')
-	const reader = M.createFeedReader(feed, { sampleRate: 44100 })
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
 	t.equal((await readFeed(reader)).length, 44100)
 	t.ok(reader.ended)
 	file.setLoop(true)
@@ -1040,21 +1106,31 @@ T.test("feed does not end while a loop is pending", async (t) => {
 	file.close()
 })
 
-T.test("attach and detach validation", async (t) => {
-	t.timeout(10e3)
-	const { file, tracks } = await openTwoTracks()
-	const feed = M.createFeed()
-	file.attach(feed, tracks[0])
-	t.throws(() => file.attach(feed, tracks[1]))
-	t.throws(() => file.attach(feed))
-	const silent = M.createFeed()
-	file.attach(silent)
-	t.throws(() => file.attach(M.createFeed()))
-	t.throws(() => file.detach(new SharedArrayBuffer(16)))
-	file.detach(M.createFeed())
-	file.detach(silent)
-	file.attach(silent)
-	file.close()
-	file.detach(feed)
-	t.throws(() => file.attach(M.createFeed(), tracks[1]))
+T.test("a track attached past its end does not fail", async (t) => {
+	t.timeout(20e3)
+	for (let i = 0; i < 15; i++) {
+		const file = await M.open(fixture('late-video.webm'))
+		const errors = []
+		file.on('decodeError', ({ error }) => { errors.push(error) })
+		const silent = M.createAudioFeed()
+		const silentReader = M.createAudioFeedReader(silent, { sampleRate: 48000 })
+		file.attachSilentFeed(silent)
+		file.seek(2.4)
+		const feed = M.createAudioFeed()
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
+		file.tracks.find((x) => x.type === 'audio').attachFeed(feed)
+		const channels = [ new Float32Array(480) ]
+		for (let k = 0; k < 20; k++) {
+			silentReader.readInto(channels)
+			await sleep(5)
+		}
+		await reader.wait()
+		file._poll()
+		t.equal(errors, [])
+		reader.close()
+		silentReader.close()
+		file.close()
+		feed.destroy()
+		silent.destroy()
+	}
 })

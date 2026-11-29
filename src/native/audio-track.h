@@ -2,31 +2,61 @@
 #define _MEDIA_DECODERS_AUDIO_TRACK_H_
 
 #include "track.h"
+#include "codec.h"
 #include "audio-pipeline.h"
-#include "feed-writer.h"
+#include "audio-feed-writer.h"
 #include <vector>
 
-class AudioTrack : public Track {
+class AudioTrack : public StreamTrack, public AudioPlayback {
 public:
 	AudioTrack (TrackHost &host, int index, AVStream *stream);
+	~AudioTrack () override;
 
-	FeedWriter *feed () override { return &_writer; }
+	AudioFeedWriter *writer () { return &_writer; }
 	FeedLink *link () override { return &_writer; }
+	void disable () override;
 	void clear (bool keep_ready) override;
 	void restart (double time, bool keep_ready) override;
-	void queue (AVPacket *packet) override;
 	bool complete () override;
 	bool hasRoom () override;
 	StepResult step (std::unique_lock<std::mutex> &lock) override;
 	bool canSeekForward (double time, int64_t segment) override;
 	void seekForward (double time, int64_t segment) override;
 
+	double position () override { return _writer.position(_host.segmentStart()); }
+	bool takeReaderChange (double *time) override { return _writer.takeReaderChange(_host.segmentStart(), time); }
+
+	Track &track () override { return *this; }
+	bool canKeepPlaying () override;
+	double keepPlaying () override;
+	double preroll () const override { return AudioPipeline::preroll(stream); }
+	void resumeLoop () override { _writer.resumeLoop(); }
+	LoopCut cutAtLoop (int64_t *segment) override;
+
 private:
-	void _configure (AVCodecContext *ctx) override;
+	struct Decode {
+		AVPacket *packet = nullptr;
+		bool drain = false;
+		Received received = Received::Error;
+		int receive_error = 0;
+		bool sent = false;
+		int send_error = 0;
+		bool drained = false;
+	};
+
+	int _openCodec (std::unique_lock<std::mutex> &lock) override;
+	void _configure (AVCodecContext *ctx);
+	void _clearDecoder (bool keep_ready);
+	Decode _take ();
+	void _decode (Decode &work);
+	StepResult _commit (const Decode &work);
 	void _handleFrame ();
 	int64_t _writePending ();
 
-	FeedWriter _writer;
+	Codec _codec;
+	AVFrame *_stash = nullptr;
+	bool _has_stash = false;
+	AudioFeedWriter _writer;
 	AudioPipeline _pipeline;
 	std::vector<const float *> _sources;
 	double _audio_end = -1;

@@ -1,35 +1,20 @@
 #include "track.h"
-#include "feed-writer.h"
+#include "time-epsilon.h"
 
 
-Track::Track (TrackHost &host, int index, AVStream *stream)
-	: index(index)
+StreamTrack::StreamTrack (TrackHost &host, int index, AVStream *stream)
+	: Track(host)
+	, index(index)
 	, stream(stream)
 	, type(stream->codecpar->codec_type)
-	, _host(host)
 {
-	_stash = av_frame_alloc();
+	// Tracks that nothing reads are discarded at the demuxer.
 	stream->discard = AVDISCARD_ALL;
 }
 
-Track::Track (TrackHost &host)
-	: index(-1)
-	, stream(nullptr)
-	, type(AVMEDIA_TYPE_UNKNOWN)
-	, _host(host)
-{}
-
-Track::~Track ()
+StreamTrack::~StreamTrack ()
 {
 	for (AVPacket *packet : _packets) { av_packet_free(&packet); }
-	av_frame_free(&_stash);
-}
-
-FeedWriter *
-Track::attachedFeed ()
-{
-	FeedWriter *writer = feed();
-	return writer && writer->attached() ? writer : nullptr;
 }
 
 FeedLink *
@@ -40,13 +25,14 @@ Track::attachedLink ()
 }
 
 bool
-Track::enable (double segment_start)
+StreamTrack::enable (double segment_start, int threads, std::unique_lock<std::mutex> &lock)
 {
+	_threads = threads;
 	_packets_sent = 0;
 	_segment_start = segment_start;
 	_failure = TrackFailure();
 
-	const int error = _codec.open(stream->codecpar, stream->time_base, _threads, [this] (AVCodecContext *ctx) { _configure(ctx); });
+	const int error = _openCodec(lock);
 	if (error < 0) {
 		fail(error, averror(error));
 		return false;
@@ -55,100 +41,77 @@ Track::enable (double segment_start)
 	_enabled = true;
 	_opened();
 	stream->discard = AVDISCARD_DEFAULT;
-	state = TrackState::Decoding;
+	_state = TrackState::Decoding;
 	_first_in_segment = true;
 	return true;
 }
 
 void
-Track::disable ()
+StreamTrack::disable ()
 {
 	clear(false);
-	_codec.close();
 	_enabled = false;
 	stream->discard = AVDISCARD_ALL;
-	state = TrackState::Idle;
+	_state = TrackState::Idle;
 	_packets_sent = 0;
 }
 
 void
-Track::clear (bool)
+StreamTrack::clear (bool)
 {
-	if (_stash) { av_frame_unref(_stash); }
-	_has_stash = false;
 	for (AVPacket *packet : _packets) { av_packet_free(&packet); }
 	_packets.clear();
 	_queued_bytes = 0;
-	_codec.flush();
-	if (state == TrackState::Flushing || state == TrackState::Drained || state == TrackState::Ended) { state = TrackState::Decoding; }
+	if (_state == TrackState::Flushing || _state == TrackState::Drained || _state == TrackState::Ended) { _state = TrackState::Decoding; }
 	_first_in_segment = true;
 }
 
 void
-Track::restart (double time, bool keep_ready)
+StreamTrack::restart (double time, bool keep_ready)
 {
 	clear(keep_ready);
 	_segment_start = time;
 }
 
 void
-Track::queue (AVPacket *packet)
+StreamTrack::queue (AVPacket *packet)
 {
 	_queued_bytes += packet->size;
 	_packets.push_back(packet);
 }
 
 void
-Track::cutAfter (int64_t)
+StreamTrack::_cut ()
 {
 	clear(true);
-	if (state != TrackState::Failed) { state = TrackState::Ended; }
+	if (_state != TrackState::Failed) { _state = TrackState::Ended; }
 }
 
 void
-Track::finish ()
+StreamTrack::finish ()
 {
-	state = _host.fileFailed() ? TrackState::Failed : TrackState::Ended;
-	_host.notify();
+	_state = _host.fileFailed() ? TrackState::Failed : TrackState::Ended;
 }
 
 void
-Track::fail (int code, const std::string &message)
+StreamTrack::reopen ()
 {
-	state = TrackState::Failed;
+	if (_state != TrackState::Ended) { return; }
+	_state = TrackState::Drained;
+	if (FeedLink *writer = attachedLink()) { writer->reopen(); }
+}
+
+void
+StreamTrack::fail (int code, const std::string &message)
+{
+	_state = TrackState::Failed;
 	_failure = { code, message };
-	_host.reportError(message, true, index);
-}
-
-StepResult
-Track::_sendPacket (std::unique_lock<std::mutex> &lock)
-{
-	if (!_packets.empty()) {
-		AVPacket *packet = _packets.front();
-		_packets.pop_front();
-		_queued_bytes -= packet->size;
-		_packets_sent += 1;
-		lock.unlock();
-		const int error = _codec.send(packet);
-		av_packet_free(&packet);
-		lock.lock();
-		// Non-fatal: skip the packet and keep decoding, as the ffmpeg command does.
-		if (error < 0) { _host.reportError(averror(error), false, index); }
-		return StepResult::Progress;
-	}
-	if (_host.demuxEnded() && state == TrackState::Decoding) {
-		lock.unlock();
-		_codec.drain();
-		lock.lock();
-		state = TrackState::Flushing;
-		return StepResult::Progress;
-	}
-	return StepResult::NeedPackets;
+	_host.reportError(code, message, true, index);
 }
 
 void
-Track::_setDrained ()
+StreamTrack::_setDrained ()
 {
-	state = TrackState::Drained;
-	if (_packets_sent == 0 && !_host.fileFailed()) { fail(AVERROR_INVALIDDATA, "the track has no data"); }
+	_state = TrackState::Drained;
+	if (_packets_sent == 0 && _segment_start <= TIME_EPSILON && !_host.fileFailed()) { fail(AVERROR_INVALIDDATA, "the track has no data"); }
 }

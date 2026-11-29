@@ -10,10 +10,10 @@ class AudioPipeline {
 public:
 	static double preroll (const AVStream *stream);
 
-	void open (AVCodecContext *ctx, const AVStream *stream, double start_time);
-	void notePacket (const AVPacket *packet) { _trim.notePacket(packet); }
+	void open (const AVStream *stream, double start_time);
 	void clear ();
 	void restart (double time);
+	void resume ();
 
 	bool push (const AVFrame *frame, int out_rate, int out_channels);
 	int flush ();
@@ -25,7 +25,7 @@ public:
 	void consume (int64_t count);
 
 	double nextTime () const { return _next_time; }
-	int64_t inputSamples () const { return _input_samples; }
+	double decodedEnd () const { return _decoded_end; }
 
 	std::function<void (int)> onError;
 
@@ -41,8 +41,9 @@ private:
 	int _channels = 0;
 	double _next_time = 0;
 	double _from = 0;
+	bool _snap = false;
 	bool _first = true;
-	int64_t _input_samples = 0;
+	double _decoded_end = -1;
 	std::vector<std::vector<float>> _planes;
 	int64_t _offset = 0;
 	int64_t _count = 0;

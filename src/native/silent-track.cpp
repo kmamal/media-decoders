@@ -3,19 +3,10 @@
 
 
 bool
-SilentTrack::enable (double segment_start)
+SilentTrack::enable (double, int, std::unique_lock<std::mutex> &)
 {
-	_segment_start = segment_start;
 	_enabled = true;
-	state = TrackState::Decoding;
 	return true;
-}
-
-void
-SilentTrack::disable ()
-{
-	_enabled = false;
-	state = TrackState::Idle;
 }
 
 bool

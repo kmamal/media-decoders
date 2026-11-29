@@ -2,7 +2,8 @@
 #include "ffmpeg.h"
 #include "file.h"
 #include "byte-source.h"
-#include "feed-reader.h"
+#include "feed-binding.h"
+#include "audio-feed-reader.h"
 #include "video-feed-reader.h"
 #include <set>
 #include <string>
@@ -10,7 +11,7 @@
 
 // Read from the loaded libraries, so that it is right for whichever FFmpeg variant is in place.
 static Napi::Value
-_decoders (const Napi::CallbackInfo &info)
+_availableCodecs (const Napi::CallbackInfo &info)
 {
 	Napi::Env env = info.Env();
 	std::set<std::string> names;
@@ -37,9 +38,7 @@ _frameLayout (const Napi::CallbackInfo &info)
 	const int height = info[2].As<Napi::Number>().Int32Value();
 
 	FrameLayout layout;
-	if (!FrameLayout::make(format, width, height, &layout)) {
-		NAPI_THROW(Napi::Error::New(env, "invalid frame format"), Napi::Value());
-	}
+	FrameLayout::make(format, width, height, &layout);
 
 	Napi::Object result = Napi::Object::New(env);
 	result.Set("size", Napi::Number::New(env, layout.size));
@@ -75,7 +74,7 @@ static void
 _cleanup (napi_env env)
 {
 	File::closeAll(Napi::Env(env));
-	FeedReader::closeAll(Napi::Env(env));
+	AudioFeedReader::closeAll(Napi::Env(env));
 	VideoFeedReader::closeAll(Napi::Env(env));
 	ByteSource::closeAll(Napi::Env(env));
 }
@@ -88,17 +87,24 @@ init (Napi::Env env, Napi::Object exports)
 
 	exports.Set("File", File::init(env));
 	exports.Set("ByteSource", ByteSource::init(env));
-	exports.Set("decoders", Napi::Function::New(env, _decoders));
-	exports.Set("FeedReader", FeedReader::init(env));
-	exports.Set("feedHeaderSize", Napi::Number::New(env, static_cast<double>(FEED_HEADER_SIZE)));
-	exports.Set("feedUserSize", Napi::Number::New(env, static_cast<double>(FEED_USER_SIZE)));
-	exports.Set("initFeed", Napi::Function::New(env, initFeed));
-	exports.Set("position", Napi::Function::New(env, position));
-	exports.Set("VideoFeedReader", VideoFeedReader::init(env));
-	exports.Set("videoFeedHeaderSize", Napi::Number::New(env, static_cast<double>(VIDEO_FEED_HEADER_SIZE)));
+	exports.Set("copyBytes", Napi::Function::New(env, copyBytes));
+	exports.Set("availableCodecs", Napi::Function::New(env, _availableCodecs));
+	exports.Set("AudioFeedReader", AudioFeedReader::init(env));
+	exports.Set("feedSize", Napi::Number::New(env, static_cast<double>(FEED_ID_SIZE)));
+	exports.Set("initAudioFeed", Napi::Function::New(env, initAudioFeed));
 	exports.Set("initVideoFeed", Napi::Function::New(env, initVideoFeed));
+	exports.Set("destroyFeed", Napi::Function::New(env, destroyFeed));
+	exports.Set("audioPosition", Napi::Function::New(env, audioPosition));
+	exports.Set("VideoFeedReader", VideoFeedReader::init(env));
 	exports.Set("frameLayout", Napi::Function::New(env, _frameLayout));
 	exports.Set("versions", Napi::Function::New(env, _versions));
+
+	Napi::Object limits = Napi::Object::New(env);
+	limits.Set("maxAudioChannels", Napi::Number::New(env, AUDIO_FEED_MAX_CHANNELS));
+	limits.Set("minAudioFrames", Napi::Number::New(env, static_cast<double>(AUDIO_FEED_MIN_FRAMES)));
+	limits.Set("maxAudioSamples", Napi::Number::New(env, static_cast<double>(AUDIO_FEED_MAX_SAMPLES)));
+	limits.Set("maxVideoFrames", Napi::Number::New(env, VIDEO_FEED_MAX_FRAMES));
+	exports.Set("limits", limits);
 
 	napi_add_env_cleanup_hook(env, reinterpret_cast<void (*)(void *)>(_cleanup), env);
 

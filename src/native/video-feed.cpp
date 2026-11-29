@@ -1,18 +1,18 @@
 #include "video-feed.h"
-#include <new>
 
 
-void
-initVideoFeedHeader (VideoFeedHeader *header)
+VideoFeedStateRef
+createVideoFeedState ()
 {
-	new (header) VideoFeedHeader();
-	header->id = nextFeedId();
-	header->segment.store(-1);
-	header->end_segment.store(-1);
-	header->magic = VIDEO_FEED_MAGIC;
+	VideoFeedStateRef feed = std::make_shared<VideoFeedState>();
+	feed->kind = VideoFeedState::KIND;
+	feed->segment.store(-1);
+	feed->end_segment.store(-1);
+	FeedHub::add(feed);
+	return feed;
 }
 
-VideoBlock::VideoBlock (const FrameLayout &layout, const std::vector<uint8_t *> &data)
+VideoFeedBlock::VideoFeedBlock (const FrameLayout &layout, const std::vector<uint8_t *> &data)
 	: FeedData(KIND)
 	, layout(layout)
 	, count(static_cast<int>(data.size()))
@@ -32,7 +32,7 @@ VideoSlot::store (const OutFrame &value)
 }
 
 int
-VideoBlock::leaseNext ()
+VideoFeedBlock::leaseNext ()
 {
 	for (;;) {
 		int best = -1;
@@ -52,7 +52,7 @@ VideoBlock::leaseNext ()
 }
 
 bool
-VideoBlock::hasReady ()
+VideoFeedBlock::hasReady ()
 {
 	for (int i = 0; i < count; i++) {
 		if (slots[i].state.load(std::memory_order_acquire) == SLOT_READY) { return true; }
@@ -61,7 +61,7 @@ VideoBlock::hasReady ()
 }
 
 bool
-VideoBlock::release (int slot)
+VideoFeedBlock::release (int slot)
 {
 	if (slot < 0 || slot >= count) { return false; }
 	int32_t expected = SLOT_LEASED;

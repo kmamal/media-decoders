@@ -5,7 +5,7 @@
 
 
 VideoTrack::VideoTrack (TrackHost &host, int index, AVStream *stream, AVFormatContext *format)
-	: Track(host, index, stream)
+	: StreamTrack(host, index, stream)
 	, _format(format)
 {
 	_output.orientation = Orientation::of(stream->codecpar);
@@ -14,25 +14,60 @@ VideoTrack::VideoTrack (TrackHost &host, int index, AVStream *stream, AVFormatCo
 
 VideoTrack::~VideoTrack ()
 {
+	_decoder.reset();
 	av_frame_free(&_pending_frame);
-	sws_free_context(&_output.sws);
-	av_frame_free(&_output.scaled);
+	_resetOutput();
 }
 
+int
+VideoTrack::_openCodec (std::unique_lock<std::mutex> &lock)
+{
+	if (!_decoder) {
+		PacketDecoderSink &sink = *this;
+		_decoder = std::make_unique<PacketDecoder>(sink);
+	}
+	const int scaler_threads = _threads <= 2 ? _threads : std::max(1, _threads / 4);
+	const int decoder_threads = _threads <= 2 ? 1 : _threads - scaler_threads;
+	_configuring = true;
+	_decoder->configure(stream->codecpar, stream->time_base, decoder_threads, [this, scaler_threads] (AVCodecContext *) {
+		_resetOutput();
+		_output.sws = sws_alloc_context();
+		_output.sws->flags = SWS_BICUBIC;
+		_output.sws->threads = scaler_threads;
+	});
+	_flush_id = _decoder->flushId();
+	_configured_cond.wait(lock, [this] () { return !_configuring; });
+	return _configure_error;
+}
+
+// Runs after configured arrived, and the decoder thread handles commands in order, so no callback of an earlier flush id still reads _params.
 void
 VideoTrack::_opened ()
 {
-	_output.sws = sws_alloc_context();
-	_output.sws->flags = SWS_BICUBIC;
-	_output.sws->threads = _threads;
+	const AVCodecParameters *params = stream->codecpar;
+	_params.time_base = stream->time_base;
+	const AVRational rate = av_guess_frame_rate(_format, stream, nullptr);
+	_params.frame_duration = rate.num > 0 ? av_q2d(av_inv_q(rate)) : 1.0 / 25;
+	const AVCodecDescriptor *descriptor = avcodec_descriptor_get(params->codec_id);
+	_params.in_order = descriptor && !(descriptor->props & AV_CODEC_PROP_REORDER);
+	_params.full_range = params->color_range == AVCOL_RANGE_JPEG;
+	_params.colorspace = defaultColorspace(params->color_space, params->height);
+	_params.range = defaultRange(params->color_range);
+	_params.transfer = params->color_trc;
+}
+
+void
+VideoTrack::_resetOutput ()
+{
+	sws_free_context(&_output.sws);
+	av_frame_free(&_output.scaled);
 }
 
 void
 VideoTrack::disable ()
 {
-	Track::disable();
-	sws_free_context(&_output.sws);
-	av_frame_free(&_output.scaled);
+	StreamTrack::disable();
+	if (_decoder) { _decoder->unconfigure(); }
 	_ready.clear();
 }
 
@@ -45,8 +80,68 @@ VideoTrack::clear (bool keep_ready)
 	}
 	if (_pending_frame) { av_frame_unref(_pending_frame); }
 	_has_pending = false;
-	Track::clear(keep_ready);
+	_sent.clear();
+	_sent_valid = true;
+	StreamTrack::clear(keep_ready);
 	_last_decoded = -1;
+	if (_decoder) { _flush_id = _decoder->reset(); }
+	_output_blocked = false;
+}
+
+void
+VideoTrack::queue (AVPacket *packet)
+{
+	StreamTrack::queue(packet);
+	_sendPackets();
+}
+
+bool
+VideoTrack::_sendPackets ()
+{
+	if (!_decoder || _state != TrackState::Decoding) { return false; }
+	while (!_packets.empty()) {
+		AVPacket *packet = _packets.front();
+		// Packets of frames that end before the reader's position and that no other frame refers to, which many H.264 and HEVC files have, aren't even decoded, so a display that falls behind catches up on decoding too.
+		AVDiscard skip = AVDISCARD_DEFAULT;
+		if (packet->pts != AV_NOPTS_VALUE) {
+			const double end = toSeconds(packet->pts + packet->duration, _params.time_base) - _host.startTime();
+			if (packet->duration > 0 && _writer.behindReader(_host.currentSegment(), end)) { skip = AVDISCARD_NONREF; }
+		}
+		const int64_t pts = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+		if (!_decoder->decode(packet, skip)) { return false; }
+		_noteSent(pts, skip != AVDISCARD_DEFAULT);
+		_packets.pop_front();
+		_packets_sent += 1;
+	}
+	if (!_host.demuxEnded()) { return true; }
+	_decoder->flush();
+	_state = TrackState::Flushing;
+	return false;
+}
+
+void
+VideoTrack::_noteSent (int64_t pts, bool skipped)
+{
+	if (!_params.in_order || !_sent_valid) { return; }
+	if (pts == AV_NOPTS_VALUE) {
+		_sent_valid = false;
+		_sent.clear();
+		return;
+	}
+	_sent.push_back({ pts, skipped });
+}
+
+VideoTrack::Next
+VideoTrack::_nextFromPackets (int64_t pts, double *next)
+{
+	if (!_params.in_order || !_sent_valid || pts == AV_NOPTS_VALUE) { return Next::Unknown; }
+	while (!_sent.empty() && _sent.front().pts <= pts) { _sent.pop_front(); }
+	if (!_sent.empty()) {
+		if (_sent.front().skipped) { return Next::Unknown; }
+		*next = toSeconds(_sent.front().pts, _params.time_base) - _host.startTime();
+		return Next::Known;
+	}
+	return _host.demuxEnded() && _packets.empty() ? Next::Last : Next::Unknown;
 }
 
 void
@@ -59,7 +154,7 @@ VideoTrack::_prune ()
 }
 
 double
-VideoTrack::nextTime ()
+VideoTrack::_nextTime ()
 {
 	_prune();
 	if (!_ready.empty()) { return _ready.front().timestamp; }
@@ -73,7 +168,7 @@ bool
 VideoTrack::takeReaderChange (double *time)
 {
 	if (!_writer.readerChanged()) { return false; }
-	const double next = nextTime();
+	const double next = _nextTime();
 	const bool changed = _writer.takeReaderChange();
 	_ready.clear();
 	if (!changed || !enabled()) { return false; }
@@ -82,52 +177,105 @@ VideoTrack::takeReaderChange (double *time)
 }
 
 StepResult
-VideoTrack::step (std::unique_lock<std::mutex> &lock)
+VideoTrack::step (std::unique_lock<std::mutex> &)
 {
-	if (_has_pending && drained()) {
-		return _finishLast(lock) ? StepResult::Progress : StepResult::Blocked;
+	if (_output_blocked && _writer.hasFree()) {
+		_output_blocked = false;
+		_decoder->wake();
 	}
-	if (_has_stash) { return _handleFrame(lock); }
+	return _sendPackets() ? StepResult::NeedPackets : StepResult::Blocked;
+}
 
-	int error = 0;
+// The decoder callbacks check this but not pending requests, so the writer methods they reach must stay safe on a detached writer.
+bool
+VideoTrack::_current (uint64_t flush_id) const
+{
+	return flush_id == _flush_id && !_host.closing();
+}
+
+void
+VideoTrack::_finishOutput (Output output, std::unique_lock<std::mutex> &lock)
+{
+	if (output == Output::Stale) { return; }
+	const bool blocked = output == Output::Blocked;
+	_output_blocked = blocked;
+	const FeedRef feed = _writer.takeReaderNotify() ? _writer.feed() : nullptr;
+	const bool wake = blocked || complete() || failed();
 	lock.unlock();
-	const Received received = _codec.receive(_stash, &error);
-	lock.lock();
+	if (feed) { feed->wakeReader(); }
+	if (wake) { _host.wakeFile(); }
+}
 
-	if (received == Received::Frame) {
-		_has_stash = true;
-		return _handleFrame(lock);
-	}
-
-	if (received == Received::NeedPacket) { return _sendPacket(lock); }
-	if (received == Received::Error) {
-		_host.reportError(averror(error), false, index);
-		return StepResult::Progress;
-	}
-
-	_setDrained();
-	if (_has_pending) { _finishLast(lock); }
-	return StepResult::Progress;
+void
+VideoTrack::configured (int error, uint64_t)
+{
+	std::unique_lock<std::mutex> lock(_host.trackMutex());
+	_configuring = false;
+	_configure_error = error;
+	_configured_cond.notify_all();
 }
 
 bool
-VideoTrack::_finishLast (std::unique_lock<std::mutex> &lock)
+VideoTrack::frame (AVFrame *frame, uint64_t flush_id)
+{
+	std::unique_lock<std::mutex> lock(_host.trackMutex());
+	if (!_current(flush_id)) { return true; }
+	const Output output = _handleFrame(frame, flush_id, lock);
+	_finishOutput(output, lock);
+	return output != Output::Blocked;
+}
+
+void
+VideoTrack::consumed (int64_t bytes, uint64_t flush_id)
+{
+	std::unique_lock<std::mutex> lock(_host.trackMutex());
+	if (!_current(flush_id)) { return; }
+	_queued_bytes -= bytes;
+	_sendPackets();
+	lock.unlock();
+	_host.wakeFile();
+}
+
+bool
+VideoTrack::flushed (uint64_t flush_id)
+{
+	std::unique_lock<std::mutex> lock(_host.trackMutex());
+	if (!_current(flush_id)) { return true; }
+	if (!drained()) { _setDrained(); }
+	const Output output = _has_pending ? _finishLast(flush_id, lock) : Output::Done;
+	_finishOutput(output, lock);
+	return output != Output::Blocked;
+}
+
+void
+VideoTrack::error (int code, uint64_t flush_id)
+{
+	std::unique_lock<std::mutex> lock(_host.trackMutex());
+	if (!_current(flush_id)) { return; }
+	_host.reportError(code, averror(code), false, index);
+}
+
+void
+VideoTrack::released ()
+{
+	_resetOutput();
+}
+
+VideoTrack::Output
+VideoTrack::_finishLast (uint64_t flush_id, std::unique_lock<std::mutex> &lock)
 {
 	const double end = std::max(
 		_host.duration(),
 		_pending.timestamp + _pending_fallback_duration);
-	return _finishPending(end, lock);
+	return _finishPending(end, true, flush_id, lock);
 }
 
-StepResult
-VideoTrack::_handleFrame (std::unique_lock<std::mutex> &lock)
+VideoTrack::Output
+VideoTrack::_handleFrame (AVFrame *frame, uint64_t flush_id, std::unique_lock<std::mutex> &lock)
 {
-	AVFrame *frame = _stash;
-	const AVRational time_base = stream->time_base;
-
 	double timestamp;
 	if (frame->best_effort_timestamp != AV_NOPTS_VALUE) {
-		timestamp = toSeconds(frame->best_effort_timestamp, time_base) - _host.startTime();
+		timestamp = toSeconds(frame->best_effort_timestamp, _params.time_base) - _host.startTime();
 	}
 	else if (_last_decoded >= 0) {
 		timestamp = _last_decoded + _last_duration;
@@ -136,99 +284,105 @@ VideoTrack::_handleFrame (std::unique_lock<std::mutex> &lock)
 		timestamp = _segment_start;
 	}
 
-	double fallback_duration = frame->duration > 0 ? toSeconds(frame->duration, time_base) : 0;
-	if (fallback_duration <= 0) {
-		const AVRational rate = av_guess_frame_rate(_format, stream, nullptr);
-		fallback_duration = rate.num > 0 ? av_q2d(av_inv_q(rate)) : 1.0 / 25;
-	}
+	double fallback_duration = frame->duration > 0 ? toSeconds(frame->duration, _params.time_base) : 0;
+	if (fallback_duration <= 0) { fallback_duration = _params.frame_duration; }
 
 	if (_first_in_segment) {
 		if (!_has_pending && timestamp > _segment_start + TIME_EPSILON) {
 			const int slot = _writer.acquire();
-			if (slot < 0) { return StepResult::Blocked; }
-			_first_in_segment = false;
-			const AVCodecParameters *params = stream->codecpar;
-			const VideoBlockRef &block = _writer.block();
+			if (slot < 0) { return Output::Blocked; }
+			const VideoFeedBlockRef &block = _writer.block();
 			{
 				std::unique_lock<std::mutex> pixels(block->mutex);
-				if (block->alive) { VideoOutput::fillBlack(block->layout, block->slots[slot].data, params->color_range == AVCOL_RANGE_JPEG); }
+				if (block->alive) { VideoOutput::fillBlack(block->layout, block->slots[slot].data, _params.full_range); }
 			}
 			OutFrame black;
 			black.timestamp = _segment_start;
 			black.duration = timestamp - _segment_start;
-			black.colorspace = defaultColorspace(params->color_space, params->height);
-			black.range = defaultRange(params->color_range);
-			black.transfer = params->color_trc;
+			black.colorspace = _params.colorspace;
+			black.range = _params.range;
+			black.transfer = _params.transfer;
 			_pushReady(slot, black);
-			return StepResult::Progress;
 		}
 		_first_in_segment = false;
 	}
 
-	if (_has_pending && !_finishPending(timestamp, lock)) { return StepResult::Blocked; }
+	if (_has_pending) {
+		const Output finished = _finishPending(timestamp, false, flush_id, lock);
+		if (finished != Output::Done) { return finished; }
+	}
+
+	double next_timestamp = 0;
+	const Next next = _nextFromPackets(frame->best_effort_timestamp, &next_timestamp);
 
 	av_frame_move_ref(_pending_frame, frame);
-	_has_stash = false;
 	_has_pending = true;
 	_pending.timestamp = timestamp;
 	_pending_fallback_duration = fallback_duration;
 	_last_decoded = timestamp;
 	_last_duration = fallback_duration;
-	return StepResult::Progress;
+
+	Output output = Output::Done;
+	if (next == Next::Known) { output = _finishPending(next_timestamp, false, flush_id, lock); }
+	else if (next == Next::Last) { output = _finishLast(flush_id, lock); }
+	return output == Output::Blocked ? Output::Done : output;
 }
 
-bool
-VideoTrack::_finishPending (double next_timestamp, std::unique_lock<std::mutex> &lock)
+VideoTrack::Output
+VideoTrack::_finishPending (double next_timestamp, bool last, uint64_t flush_id, std::unique_lock<std::mutex> &lock)
 {
 	const double timestamp = _pending.timestamp;
 	const bool before_target = next_timestamp <= _segment_start + TIME_EPSILON;
-	if (before_target && !drained()) {
+	if (before_target && !last) {
 		_has_pending = false;
 		av_frame_unref(_pending_frame);
-		return true;
+		return Output::Done;
 	}
 
 	double duration = next_timestamp - timestamp;
 	if (duration <= 0) { duration = _pending_fallback_duration; }
 
 	const int64_t segment = _host.currentSegment();
-	if (!drained() && _writer.behindReader(segment, timestamp + duration)) {
+	// Frames that end before the reader's position are dropped without converting them.
+	if (!last && _writer.behindReader(segment, timestamp + duration)) {
 		_has_pending = false;
 		av_frame_unref(_pending_frame);
 		_writer.noteEnd(segment, timestamp + duration);
-		return true;
+		return Output::Done;
 	}
 
 	const int slot = _writer.acquire();
-	if (slot < 0) { return false; }
+	if (slot < 0) { return Output::Blocked; }
 	_has_pending = false;
-	const VideoBlockRef block = _writer.block();
+	const VideoFeedBlockRef block = _writer.block();
 
 	OutFrame out;
 	out.timestamp = timestamp;
 	out.duration = duration;
 
+	// Moved out with _converting set before unlocking, so complete() and _nextTime() stay right for the file thread meanwhile.
 	AVFrame *frame = av_frame_alloc();
 	av_frame_move_ref(frame, _pending_frame);
-	const bool full_range = stream->codecpar->color_range == AVCOL_RANGE_JPEG;
 	_converting = timestamp;
 	lock.unlock();
 	int error = 0;
 	{
 		std::unique_lock<std::mutex> pixels(block->mutex);
-		if (block->alive) { error = _output.convert(frame, block->layout, block->slots[slot].data, full_range, &out); }
+		if (block->alive) { error = _output.convert(frame, block->layout, block->slots[slot].data, _params.full_range, &out); }
 	}
 	lock.lock();
 	_converting = -1;
 	av_frame_free(&frame);
-	if (error < 0) { _host.reportError(averror(error), false, index); }
 
-	if (_writer.block() != block) {
+	const bool stale = !_current(flush_id);
+	const bool superseded = _host.currentSegment() != segment && timestamp + duration <= _segment_start + TIME_EPSILON;
+	if (stale || superseded || _writer.block() != block) {
 		block->slots[slot].state.store(SLOT_FREE, std::memory_order_release);
-		return true;
+		return stale ? Output::Stale : Output::Done;
 	}
+	if (error < 0) { _host.reportError(error, averror(error), false, index); }
 	_pushReady(slot, out);
-	return true;
+	return Output::Done;
 }
 
 void
@@ -238,7 +392,6 @@ VideoTrack::_pushReady (int slot, const OutFrame &frame)
 	out.segment = _host.currentSegment();
 	_writer.publish(slot, out);
 	_ready.push_back(out);
-	_host.notify();
 }
 
 bool
@@ -289,7 +442,7 @@ VideoTrack::seekForward (double time, int64_t segment)
 void
 VideoTrack::cutAfter (int64_t segment)
 {
-	Track::cutAfter(segment);
+	_cut();
 	std::deque<OutFrame> kept;
 	for (const OutFrame &frame : _ready) {
 		if (frame.segment > segment) { _writer.takeBack(frame); }

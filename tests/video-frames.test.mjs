@@ -1,5 +1,4 @@
 import T from '@kmamal/testing'
-import Fs from 'node:fs'
 import M from '../src/javascript/index.js'
 import { fixture, readAll, near } from './helpers/common.mjs'
 
@@ -12,18 +11,10 @@ const CODEC_FIXTURES = {
 	hevc: 'hevc.mp4',
 }
 
-T.test("decoders list", (t) => {
-	for (const codec of [ 'vp8', 'vp9', 'av1', 'theora', 'opus', 'vorbis', 'flac', 'mp3', 'pcm_s16le' ]) {
-		t.ok(M.decoders.includes(codec), { codec })
-	}
-	t.ok(!M.decoders.includes('mpeg2video'))
-	t.equal(typeof M.versions.ffmpeg, 'string')
-})
-
 for (const [ codec, name ] of Object.entries(CODEC_FIXTURES)) {
 	T.test(`decode ${codec}`, async (t) => {
 		t.timeout(10e3)
-		if (!M.decoders.includes(codec)) { return }
+		if (!M.availableCodecs.includes(codec)) { return }
 		const file = await M.open(fixture(name))
 		t.ok(near(file.duration, 2, 0.01), { duration: file.duration })
 		const track = file.tracks.find((x) => x.type === 'video')
@@ -61,27 +52,6 @@ T.test("frame buffers are shared and can't be detached", async (t) => {
 	file.close()
 })
 
-T.test("open from buffer", async (t) => {
-	t.timeout(10e3)
-	const file = await M.open(Fs.readFileSync(fixture('vp9.webm')))
-	const frames = await readAll(file.tracks[0].createReader({ format: 'gray' }))
-	t.equal(frames.map((x) => x.number), Array.from({ length: 20 }, (_, i) => i))
-	file.close()
-})
-
-T.test("open from file URL", async (t) => {
-	const { pathToFileURL } = await import('node:url')
-	const file = await M.open(pathToFileURL(fixture('vp9.webm')))
-	t.equal(file.tracks.length, 1)
-	file.close()
-})
-
-T.test("open errors", async (t) => {
-	t.timeout(10e3)
-	await t.throwsAsync(() => M.open(fixture('does-not-exist.webm')))
-	await t.throwsAsync(() => M.open(Buffer.from('definitely not a media file')))
-})
-
 T.test("frame formats", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('vp9.webm'))
@@ -97,7 +67,7 @@ T.test("frame formats", async (t) => {
 	t.equal(frame.planes[1].length, 16 * 9)
 	t.equal(frame.planes[2].length, 16 * 9)
 	t.equal(frame.data, undefined)
-	t.equal(frame.matrix, 'bt601')
+	t.equal(frame.colorMatrix, 'bt601')
 	t.equal(frame.fullRange, false)
 	t.equal(frame.transfer, 'sdr')
 	t.equal(frame.planes[0][0], 16)
@@ -109,13 +79,14 @@ T.test("frame formats", async (t) => {
 	const frame2 = await reader2.read()
 	t.equal(frame2.format, 'rgba')
 	t.equal(frame2.data.length, 64 * 48 * 4)
-	t.equal(frame2.matrix, undefined)
+	t.equal(frame2.colorMatrix, undefined)
 	t.equal([ ...frame2.data.subarray(0, 4) ], [ 0, 0, 0, 255 ])
 	t.throws(() => file2.tracks[0].createReader())
 	file2.close()
 })
 
 const TARGET = [ 200, 50, 100 ]
+
 const COLOR_FIXTURES = [
 	[ 'hd-bt601.webm', 'bt601', false ],
 	[ 'hd-bt709.webm', 'bt709', false ],
@@ -131,7 +102,7 @@ for (const [ name, matrix, fullRange ] of COLOR_FIXTURES) {
 		t.timeout(10e3)
 		const file = await M.open(fixture(name))
 		const track = file.tracks[0]
-		t.equal(track.matrix, matrix)
+		t.equal(track.colorMatrix, matrix)
 		t.equal(track.fullRange, fullRange)
 
 		const rgba = await track.createReader({ format: 'rgba', width: 16, height: 16 }).read()
@@ -141,7 +112,7 @@ for (const [ name, matrix, fullRange ] of COLOR_FIXTURES) {
 
 		const file2 = await M.open(fixture(name))
 		const yuv = await file2.tracks[0].createReader({ format: 'yuv420p', width: 16, height: 16 }).read()
-		t.equal(yuv.matrix, matrix)
+		t.equal(yuv.colorMatrix, matrix)
 		t.equal(yuv.fullRange, fullRange)
 		file2.close()
 
@@ -157,10 +128,10 @@ T.test("transfer", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('pq.webm'))
 	t.equal(file.tracks[0].transfer, 'pq')
-	t.equal(file.tracks[0].matrix, 'bt2020')
+	t.equal(file.tracks[0].colorMatrix, 'bt2020')
 	const frame = await file.tracks[0].createReader({ format: 'yuv420p' }).read()
 	t.equal(frame.transfer, 'pq')
-	t.equal(frame.matrix, 'bt2020')
+	t.equal(frame.colorMatrix, 'bt2020')
 	file.close()
 })
 
@@ -259,19 +230,40 @@ T.test("no display matrix", async (t) => {
 	t.equal(track.displayWidth, 34)
 })
 
-T.test("track that starts late", async (t) => {
+const ODD_SIZE_PLANES = [
+	{ width: 33, height: 17, value: (x, y) => 16 + 6 * x + 2 * y },
+	{ width: 17, height: 9, value: (x, y) => 16 + 5 * x + 3 * y },
+	{ width: 17, height: 9, value: (x, y) => 240 - 6 * x - 4 * y },
+]
+
+const planeMismatches = (plane, { width, height, value }) => {
+	const mismatches = []
+	for (let y = 0; y < height; y++) {
+		for (let x = 0; x < width; x++) {
+			const actual = plane[y * width + x]
+			if (actual !== value(x, y)) { mismatches.push({ x, y, actual, expected: value(x, y) }) }
+		}
+	}
+	return mismatches.slice(0, 4)
+}
+
+T.test("yuv420p at the source's odd size", async (t) => {
 	t.timeout(10e3)
-	const file = await M.open(fixture('late-video.webm'))
-	t.equal(file.startTime, 0)
-	t.ok(near(file.duration, 2.5, 0.01), { duration: file.duration })
-	const track = file.tracks.find((x) => x.type === 'video')
-	t.ok(near(track.startTime, 0.5, 1e-3))
-	const frames = await readAll(track.createReader({ format: 'gray' }))
-	t.equal(frames.length, 21)
-	t.equal(frames[0].timestamp, 0)
-	t.ok(near(frames[0].duration, 0.5, 1e-3))
-	t.equal(frames[0].luma, 16)
-	t.ok(near(frames[1].timestamp, 0.5, 1e-3))
-	t.equal(frames[1].number, 0)
-	file.close()
+	let count = 0
+	for await (const frame of M.decodeVideo(fixture('odd-size.webm'), { format: 'yuv420p' })) {
+		t.equal(frame.planes.map((plane) => plane.length), ODD_SIZE_PLANES.map(({ width, height }) => width * height))
+		ODD_SIZE_PLANES.forEach((reference, i) => {
+			t.equal(planeMismatches(frame.planes[i], reference), [], { plane: i })
+		})
+		count++
+	}
+	t.equal(count, 2)
+})
+
+T.test("gray at the source's odd size", async (t) => {
+	t.timeout(10e3)
+	const frame = await M.decodeFrame(fixture('odd-size.webm'), 0, { format: 'gray' })
+	t.equal(frame.data.length, 33 * 17)
+	t.equal(planeMismatches(frame.data, ODD_SIZE_PLANES[0]), [])
+	t.equal(frame.fullRange, false)
 })

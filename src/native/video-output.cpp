@@ -154,60 +154,69 @@ VideoOutput::convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, 
 {
 	frame->colorspace = defaultColorspace(frame->colorspace, frame->height);
 	frame->color_range = defaultRange(frame->color_range);
+	out->colorspace = frame->colorspace;
+	out->range = frame->color_range;
+	out->transfer = frame->color_trc;
 
 	const int format = layout.format == AV_PIX_FMT_GRAY8 ? AV_PIX_FMT_YUV420P : layout.format;
 	const int width = orientation.swap ? layout.height : layout.width;
 	const int height = orientation.swap ? layout.width : layout.height;
-	if (scaled && (scaled->format != format || scaled->width != width || scaled->height != height)) { av_frame_free(&scaled); }
-	if (!scaled) {
-		scaled = av_frame_alloc();
-		scaled->format = format;
-		scaled->width = width;
-		scaled->height = height;
-		const int error = av_frame_get_buffer(scaled, 0);
+	AVFrame *dst = frame;
+	int error = 0;
+	if (format != AV_PIX_FMT_YUV420P || frame->format != format || frame->width != width || frame->height != height) {
+		if (scaled && (scaled->format != format || scaled->width != width || scaled->height != height)) { av_frame_free(&scaled); }
+		if (!scaled) {
+			scaled = av_frame_alloc();
+			scaled->format = format;
+			scaled->width = width;
+			scaled->height = height;
+			error = av_frame_get_buffer(scaled, 0);
+			if (error < 0) {
+				av_frame_free(&scaled);
+				fillBlack(layout, data, full_range);
+				return error;
+			}
+		}
+		dst = scaled;
+		if (layout.format == AV_PIX_FMT_RGBA) {
+			dst->colorspace = AVCOL_SPC_RGB;
+			dst->color_range = AVCOL_RANGE_JPEG;
+		}
+		else {
+			dst->colorspace = frame->colorspace;
+			dst->color_range = frame->color_range;
+		}
+		dst->color_primaries = frame->color_primaries;
+		dst->color_trc = frame->color_trc;
+
+		// FFMPEG BUG WORKAROUND (libswscale stride bug, tracked in ../media-decoders-upstream-todo.md):
+		// libswscale gives wrong pixels or writes past the end of a caller's buffer whose stride is the packed row width, so it scales into the FFmpeg-allocated `scaled` frame and the loop below copies the result out.
+		// Seen in FFmpeg 9.0.2 (libswscale 10.1.102) for rgba and yuv420p output; in FFmpeg 9.1 (libswscale 10.5.100) rgba is fixed but yuv420p is still affected.
+		// Once fixed, point `dst` at `data` with the layout's strides when the orientation is the identity, and keep `scaled` and the copy only for rotated or flipped video.
+		error = sws_scale_frame(sws, dst, frame);
 		if (error < 0) {
-			av_frame_free(&scaled);
 			fillBlack(layout, data, full_range);
 			return error;
 		}
 	}
-	AVFrame *dst = scaled;
-	if (layout.format == AV_PIX_FMT_RGBA) {
-		dst->colorspace = AVCOL_SPC_RGB;
-		dst->color_range = AVCOL_RANGE_JPEG;
-	}
-	else {
-		dst->colorspace = frame->colorspace;
-		dst->color_range = frame->color_range;
-	}
-	dst->color_primaries = frame->color_primaries;
-	dst->color_trc = frame->color_trc;
 
-	// libswscale scales into a frame that FFmpeg allocated and we copy out of it, because libswscale 9.0.2 skips the last columns or writes past the end of rgba buffers whose stride is not a multiple of 64 bytes.
-	const int error = sws_scale_frame(sws, dst, frame);
-	if (error < 0) { fillBlack(layout, data, full_range); }
-	else {
-		const int bytes = layout.format == AV_PIX_FMT_RGBA ? 4 : 1;
-		for (int i = 0; i < layout.count; i++) {
-			const PlaneLayout &to = layout.planes[i];
-			if (orientation.identity()) {
-				av_image_copy_plane(data + to.offset, to.stride, dst->data[i], dst->linesize[i], to.width * bytes, to.height);
-				continue;
-			}
-			const int from_width = orientation.swap ? to.height : to.width;
-			const int from_height = orientation.swap ? to.width : to.height;
-			if (bytes == 4) {
-				_orientPlane<4>(dst->data[i], dst->linesize[i], from_width, from_height, data + to.offset, to.stride, to.width, to.height, orientation);
-			}
-			else {
-				_orientPlane<1>(dst->data[i], dst->linesize[i], from_width, from_height, data + to.offset, to.stride, to.width, to.height, orientation);
-			}
+	// The display matrix is applied after the conversion, as the ffmpeg command applies it.
+	const int bytes = layout.format == AV_PIX_FMT_RGBA ? 4 : 1;
+	for (int i = 0; i < layout.count; i++) {
+		const PlaneLayout &to = layout.planes[i];
+		if (orientation.identity()) {
+			av_image_copy_plane(data + to.offset, to.stride, dst->data[i], dst->linesize[i], to.width * bytes, to.height);
+			continue;
+		}
+		const int from_width = orientation.swap ? to.height : to.width;
+		const int from_height = orientation.swap ? to.width : to.height;
+		if (bytes == 4) {
+			_orientPlane<4>(dst->data[i], dst->linesize[i], from_width, from_height, data + to.offset, to.stride, to.width, to.height, orientation);
+		}
+		else {
+			_orientPlane<1>(dst->data[i], dst->linesize[i], from_width, from_height, data + to.offset, to.stride, to.width, to.height, orientation);
 		}
 	}
-
-	out->colorspace = frame->colorspace;
-	out->range = frame->color_range;
-	out->transfer = frame->color_trc;
 	return error;
 }
 

@@ -1,23 +1,16 @@
 import T from '@kmamal/testing'
 import Fs from 'node:fs'
+import Os from 'node:os'
 import { Worker } from 'node:worker_threads'
 import M from '../src/javascript/index.js'
-import { root, fixture, frameNumber, near, sleep } from './helpers/common.mjs'
+import { root, fixture, frameNumber, near, sleep, threadCount } from './helpers/common.mjs'
 
 const GRAY = { format: 'gray', width: 64, height: 48 }
-
-const nextFrame = async (reader) => {
-	for (;;) {
-		const frame = reader.next()
-		if (frame || reader.ended || reader.closed) { return frame }
-		await reader.wait()
-	}
-}
 
 const readNext = async (reader, limit = Infinity) => {
 	const frames = []
 	while (frames.length < limit) {
-		const frame = await nextFrame(reader)
+		const frame = await reader.read()
 		if (!frame) { break }
 		frames.push({ number: frameNumber(frame), timestamp: frame.timestamp, segment: frame.segment, file: frame.file })
 		reader.release(frame)
@@ -25,22 +18,22 @@ const readNext = async (reader, limit = Infinity) => {
 	return frames
 }
 
-const attachVideo = async (name, options = GRAY) => {
+const attachVideo = async (name, options = GRAY, create = M.createVideoFeedReader) => {
 	const file = await M.open(fixture(name))
 	const feed = M.createVideoFeed()
-	const reader = M.createVideoFeedReader(feed, options)
-	file.attach(feed, file.tracks.find((x) => x.type === 'video'))
+	const reader = create(feed, options)
+	file.tracks.find((x) => x.type === 'video').attachFeed(feed)
 	return { file, feed, reader }
 }
 
-T.test("video feed reads every frame in order with next()", async (t) => {
+T.test("video feed reads every frame in order with tryRead()", async (t) => {
 	t.timeout(10e3)
 	const { file, reader } = await attachVideo('vp9.webm')
-	const first = await nextFrame(reader)
+	const first = await reader.read()
 	t.equal(first.planes.length, 1)
 	t.equal(first.data.length, 64 * 48)
 	t.equal(first.displayWidth, file.tracks[0].displayWidth)
-	t.equal(first.matrix, file.tracks[0].matrix)
+	t.equal(first.colorMatrix, file.tracks[0].colorMatrix)
 	t.equal(first.file, file.id)
 	t.equal(first.segment, 0)
 	reader.release(first)
@@ -48,7 +41,7 @@ T.test("video feed reads every frame in order with next()", async (t) => {
 	t.equal(frames.map((x) => x.number), Array.from({ length: 19 }, (_, i) => i + 1))
 	t.ok(near(frames.at(-1).timestamp, 1.9, 1e-3))
 	t.ok(reader.ended)
-	t.equal(reader.next(), null)
+	t.equal(reader.tryRead(), null)
 	reader.close()
 	file.close()
 })
@@ -57,12 +50,12 @@ T.test("video feed reader opened after the attach", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('vp9.webm'))
 	const feed = M.createVideoFeed()
-	file.attach(feed, file.tracks[0])
+	file.tracks[0].attachFeed(feed)
 	await sleep(20)
 	const reader = M.createVideoFeedReader(feed, { format: 'rgba', width: 8, height: 6 })
-	const frame = await nextFrame(reader)
+	const frame = await reader.read()
 	t.equal(frame.data.length, 8 * 6 * 4)
-	t.equal(frame.matrix, undefined)
+	t.equal(frame.colorMatrix, undefined)
 	reader.release(frame)
 	t.equal((await readNext(reader)).length, 19)
 	reader.close()
@@ -71,7 +64,7 @@ T.test("video feed reader opened after the attach", async (t) => {
 
 T.test("video feed at() returns the frame for a time", async (t) => {
 	t.timeout(10e3)
-	const { file, reader } = await attachVideo('vp9.webm', { ...GRAY, frames: 3 })
+	const { file, reader } = await attachVideo('vp9.webm', { ...GRAY, frames: 3 }, M.createVideoFeedSampler)
 	const results = []
 	for (const time of [ 0, 0.05, 0.25, 0.25, 0.71, 1, 1.95, 2, 2.5 ]) {
 		await reader.wait({ time })
@@ -95,9 +88,21 @@ T.test("video feed at() returns the frame for a time", async (t) => {
 	file.close()
 })
 
+T.test("a closed video feed reader throws from at()", async (t) => {
+	t.timeout(10e3)
+	const { file, reader } = await attachVideo('vp9.webm', GRAY, M.createVideoFeedSampler)
+	await reader.wait({ time: 0.3 })
+	const frame = reader.at({ time: 0.3 }).frame
+	t.equal(frameNumber(frame), 3)
+	reader.close()
+	t.throwsWith(() => reader.at({ time: 0.3 }), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	reader.release(frame)
+	file.close()
+})
+
 T.test("video feed at() repeats its frame until the next one is due", async (t) => {
 	t.timeout(10e3)
-	const { file, reader } = await attachVideo('vp9.webm')
+	const { file, reader } = await attachVideo('vp9.webm', GRAY, M.createVideoFeedSampler)
 	await reader.wait({ time: 0.3 })
 	const frame = reader.at({ time: 0.3 }).frame
 	t.equal(frameNumber(frame), 3)
@@ -113,7 +118,7 @@ T.test("video feed at() repeats its frame until the next one is due", async (t) 
 
 T.test("video feed at() keeps its frame for another file and follows the latest segment", async (t) => {
 	t.timeout(10e3)
-	const { file, reader } = await attachVideo('vp9.webm')
+	const { file, reader } = await attachVideo('vp9.webm', GRAY, M.createVideoFeedSampler)
 	await reader.wait({ time: 0.5 })
 	const frame = reader.at({ time: 0.5 }).frame
 	t.equal(frameNumber(frame), 5)
@@ -136,19 +141,19 @@ T.test("video feed at() keeps its frame for another file and follows the latest 
 T.test("video feed at() follows an audio feed", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('short-audio.webm'))
-	const audioFeed = M.createFeed()
+	const audioFeed = M.createAudioFeed()
 	const videoFeed = M.createVideoFeed()
-	const audio = M.createFeedReader(audioFeed, { sampleRate: 48000 })
-	const video = M.createVideoFeedReader(videoFeed, GRAY)
-	file.attach(audioFeed, file.tracks.find((x) => x.type === 'audio'))
-	file.attach(videoFeed, file.tracks.find((x) => x.type === 'video'))
+	const audio = M.createAudioFeedReader(audioFeed, { sampleRate: 48000 })
+	const video = M.createVideoFeedSampler(videoFeed, GRAY)
+	file.tracks.find((x) => x.type === 'audio').attachFeed(audioFeed)
+	file.tracks.find((x) => x.type === 'video').attachFeed(videoFeed)
 	const channels = [ new Float32Array(4800) ]
 	let position
 	let frame = null
 	while (!frame) {
 		await audio.wait(4800)
 		audio.readInto(channels)
-		position = M.getPosition(audioFeed)
+		position = M.getAudioPosition(audioFeed)
 		await video.wait(position)
 		frame = video.at(position).frame
 	}
@@ -162,31 +167,105 @@ T.test("video feed at() follows an audio feed", async (t) => {
 	file.close()
 })
 
-T.test("a video feed reader uses next() or at() but not both", async (t) => {
+T.test("video feed at() follows an audio feed when the video is attached mid-playback", async (t) => {
+	t.timeout(10e3)
+	const file = await M.open(fixture('short-audio.webm'))
+	const audioFeed = M.createAudioFeed()
+	const audio = M.createAudioFeedReader(audioFeed, { sampleRate: 48000 })
+	file.tracks.find((x) => x.type === 'audio').attachFeed(audioFeed)
+	const channels = [ new Float32Array(4800) ]
+	let read = 0
+	while (read < 14400) {
+		await audio.wait(4800)
+		read += audio.readInto(channels)
+	}
+	const videoFeed = M.createVideoFeed()
+	const video = M.createVideoFeedSampler(videoFeed, GRAY)
+	file.tracks.find((x) => x.type === 'video').attachFeed(videoFeed)
+	let position
+	let frame = null
+	while (!frame) {
+		await audio.wait(4800)
+		read += audio.readInto(channels)
+		position = M.getAudioPosition(audioFeed)
+		await video.wait(position)
+		frame = video.at(position).frame
+	}
+	t.equal(position.segment, 0)
+	t.ok(near(position.time, read / 48000, 1e-6), { position, read })
+	t.equal(frame.segment, 0)
+	t.ok(frame.timestamp <= position.time && position.time < frame.timestamp + frame.duration, frame)
+	audio.close()
+	video.close()
+	file.close()
+})
+
+T.test("video feed at() catches up without losing the frames it shows", async (t) => {
+	t.timeout(10e3)
+	for (const name of [ 'h264.mp4', 'vp9.mp4', 'vp9.webm' ]) {
+		const file = await M.open(fixture(name))
+		const feed = M.createVideoFeed()
+		const reader = M.createVideoFeedSampler(feed, GRAY)
+		reader.at({ time: 1.55 })
+		file.tracks.find((x) => x.type === 'video').attachFeed(feed)
+		const numbers = []
+		for (const time of [ 1.55, 1.65, 1.75, 1.85, 1.95 ]) {
+			await reader.wait({ time })
+			numbers.push(frameNumber(reader.at({ time }).frame))
+		}
+		t.equal({ name, numbers }, { name, numbers: [ 15, 16, 17, 18, 19 ] })
+		reader.close()
+		file.close()
+	}
+})
+
+T.test("video feed at() keeps the decoded frames that a short seek reuses", async (t) => {
+	t.timeout(10e3)
+	const { file, reader } = await attachVideo('vp9.webm', { ...GRAY, frames: 6 }, M.createVideoFeedSampler)
+	await reader.wait({ time: 0 })
+	t.equal(frameNumber(reader.at({ time: 0 }).frame), 0)
+	await sleep(200)
+	for (let number = 2; number < 12; number++) {
+		const time = number / 10
+		const segment = file.seek(time)
+		const until = performance.now() + 20
+		while (performance.now() < until) { reader.at({ segment, time }) }
+		await reader.wait({ segment, time })
+		const { frame } = reader.at({ segment, time })
+		t.equal({ time, number: frameNumber(frame), segment: frame.segment }, { time, number, segment })
+		await sleep(200)
+	}
+	reader.close()
+	file.close()
+})
+
+T.test("a video feed sampler can take over a feed from a reader", async (t) => {
 	t.timeout(10e3)
 	const { file, feed, reader } = await attachVideo('vp9.webm')
-	await nextFrame(reader)
-	t.throws(() => reader.at({ time: 0 }), /next\(\) mode/u)
+	t.equal(frameNumber(await reader.read()), 0)
+	t.throwsWith(() => M.createVideoFeedSampler(feed, GRAY), (error) => { t.equal(error.code, 'ERR_FEED_BUSY') })
 	reader.close()
-	const other = M.createVideoFeedReader(feed, GRAY)
-	other.at({ time: 0 })
-	t.throws(() => other.next(), /at\(\) mode/u)
-	other.close()
+	const sampler = M.createVideoFeedSampler(feed, GRAY)
+	await sampler.wait({ time: 0.5 })
+	t.ok(sampler.at({ time: 0.5 }).frame)
+	sampler.close()
+	t.throwsWith(() => sampler.at({ time: 0.5 }), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	await t.throwsWithAsync(() => sampler.wait({ time: 0.5 }), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
 	file.close()
 })
 
 T.test("video feed frames wait for a release", async (t) => {
 	t.timeout(10e3)
 	const { file, reader } = await attachVideo('vp9.webm', { ...GRAY, frames: 2 })
-	const a = await nextFrame(reader)
-	const b = await nextFrame(reader)
+	const a = await reader.read()
+	const b = await reader.read()
 	t.equal([ frameNumber(a), frameNumber(b) ], [ 0, 1 ])
 	await sleep(50)
-	t.equal(reader.next(), null)
+	t.equal(reader.tryRead(), null)
 	t.equal(reader.ended, false)
 	reader.release(a)
-	reader.release(a)
-	const c = await nextFrame(reader)
+	t.throwsWith(() => reader.release(a), (error) => { t.equal(error.code, 'ERR_FRAME_RELEASED') })
+	const c = await reader.read()
 	t.equal(frameNumber(c), 2)
 	t.equal(frameNumber(b), 1)
 	reader.release(b)
@@ -201,10 +280,10 @@ T.test("video feed follows a seek and a loop", async (t) => {
 	const { file, reader } = await attachVideo('vp9.webm')
 	await readNext(reader, 3)
 	const segment = file.seek(1.5)
-	let frame = await nextFrame(reader)
+	let frame = await reader.read()
 	while (frame.segment !== segment) {
 		reader.release(frame)
-		frame = await nextFrame(reader)
+		frame = await reader.read()
 	}
 	t.equal(frameNumber(frame), 15)
 	reader.release(frame)
@@ -224,13 +303,14 @@ T.test("a reopened video feed reader continues where the old one stopped", async
 	t.timeout(10e3)
 	const { file, feed, reader } = await attachVideo('vp9.webm')
 	const before = await readNext(reader, 8)
-	t.throws(() => M.createVideoFeedReader(feed, GRAY), /already has a reader/u)
+	t.throwsWith(() => M.createVideoFeedReader(feed, GRAY), (error) => { t.equal(error.code, 'ERR_FEED_BUSY') })
 	reader.close()
-	t.equal(reader.next(), null)
-	await reader.wait()
+	t.throwsWith(() => reader.tryRead(), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	await t.throwsWithAsync(() => reader.read(), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	await t.throwsWithAsync(() => reader.wait(), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
 
 	const second = M.createVideoFeedReader(feed, { format: 'yuv420p', width: 32, height: 16 })
-	const frame = await nextFrame(second)
+	const frame = await second.read()
 	t.equal(frame.planes.map((x) => x.length), [ 32 * 16, 16 * 8, 16 * 8 ])
 	t.ok(near(frame.timestamp, 0.8, 1e-3), { timestamp: frame.timestamp })
 	t.ok(frame.segment > before.at(-1).segment)
@@ -244,18 +324,20 @@ T.test("a reopened video feed reader continues where the old one stopped", async
 T.test("detaching a video feed wakes its reader, and another file can take over", async (t) => {
 	t.timeout(10e3)
 	const { file, feed, reader } = await attachVideo('vp9.webm', { ...GRAY, frames: 2 })
-	const held = await nextFrame(reader)
-	await nextFrame(reader)
+	const held = await reader.read()
+	await reader.read()
 	const waiting = reader.wait()
-	file.detach(feed)
+	const reading = reader.read()
+	feed.detach()
 	await waiting
-	t.equal(reader.next(), null)
+	t.equal(await reading, null)
+	t.equal(reader.tryRead(), null)
 	t.equal(reader.ended, false)
 	t.equal(frameNumber(held), 0)
 	reader.release(held)
 
 	const other = await M.open(fixture('vp8.webm'))
-	other.attach(feed, other.tracks[0])
+	other.tracks[0].attachFeed(feed)
 	const frames = await readNext(reader)
 	t.equal(frames.length, 20)
 	t.ok(frames.every((x) => x.file === other.id))
@@ -264,6 +346,24 @@ T.test("detaching a video feed wakes its reader, and another file can take over"
 	reader.close()
 	other.close()
 	file.close()
+})
+
+T.test("a video feed can be attached to another file right after its file closes mid-decode", async (t) => {
+	t.timeout(30e3)
+	for (let i = 0; i < 40; i++) {
+		const { file, feed, reader } = await attachVideo('vp9.webm', { format: 'rgba', width: 1280, height: 960, frames: 2 })
+		reader.release(await reader.read())
+		await sleep(Math.random() * 10)
+		file.close()
+
+		const other = await M.open(fixture('vp8.webm'))
+		other.tracks[0].attachFeed(feed)
+		const frames = await readNext(reader)
+		t.equal(frames.length, 20)
+		t.ok(frames.every((x) => x.file === other.id))
+		reader.close()
+		other.close()
+	}
 })
 
 T.test("video feed reports a failing source", async (t) => {
@@ -275,10 +375,16 @@ T.test("video feed reports a failing source", async (t) => {
 	file.on('decodeError', () => {})
 	const feed = M.createVideoFeed()
 	const reader = M.createVideoFeedReader(feed, GRAY)
-	file.attach(feed, file.tracks.find((x) => x.type === 'video'))
+	file.tracks.find((x) => x.type === 'video').attachFeed(feed)
 	source.fail("network down")
-	const frames = await readNext(reader)
-	t.ok(frames.length > 0, frames.length)
+	let count = 0
+	await t.throwsWithAsync(async () => {
+		for (;;) {
+			reader.release(await reader.read())
+			count++
+		}
+	}, (error) => { t.equal(error, reader.error) })
+	t.ok(count > 0, count)
 	t.ok(reader.ended)
 	t.equal(reader.error.message, "network down")
 	t.equal(reader.error.fatal, true)
@@ -291,7 +397,7 @@ T.test("video feed reader on a worker thread", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('vp9.webm'))
 	const feed = M.createVideoFeed()
-	file.attach(feed, file.tracks[0])
+	file.tracks[0].attachFeed(feed)
 	const worker = new Worker(`
 		const { parentPort, workerData } = require('node:worker_threads')
 		const M = require(workerData.module)
@@ -299,7 +405,7 @@ T.test("video feed reader on a worker thread", async (t) => {
 		const step = async () => {
 			const numbers = []
 			for (;;) {
-				const frame = reader.next()
+				const frame = reader.tryRead()
 				if (frame) {
 					numbers.push(Math.round((frame.planes[0][0] - 16) / 10))
 					reader.release(frame)
@@ -312,7 +418,7 @@ T.test("video feed reader on a worker thread", async (t) => {
 			parentPort.postMessage(numbers)
 		}
 		step()
-	`, { eval: true, workerData: { feed, module: `${root}/src/javascript/index.js` } })
+	`, { eval: true, workerData: { feed: feed.buffer, module: `${root}/src/javascript/index.js` } })
 	const numbers = await new Promise((resolve, reject) => {
 		worker.once('message', resolve)
 		worker.once('error', reject)
@@ -326,7 +432,7 @@ T.test("video feed keeps working after a reader dies with its worker", async (t)
 	t.timeout(10e3)
 	const file = await M.open(fixture('vp9.webm'))
 	const feed = M.createVideoFeed()
-	file.attach(feed, file.tracks[0])
+	file.tracks[0].attachFeed(feed)
 	const worker = new Worker(`
 		const { parentPort, workerData } = require('node:worker_threads')
 		const M = require(workerData.module)
@@ -334,7 +440,7 @@ T.test("video feed keeps working after a reader dies with its worker", async (t)
 		const step = async () => {
 			let count = 0
 			while (count < 5) {
-				const frame = reader.next()
+				const frame = reader.tryRead()
 				if (frame) {
 					count += 1
 					reader.release(frame)
@@ -346,7 +452,7 @@ T.test("video feed keeps working after a reader dies with its worker", async (t)
 			setInterval(() => {}, 1000)
 		}
 		step()
-	`, { eval: true, workerData: { feed, module: `${root}/src/javascript/index.js` } })
+	`, { eval: true, workerData: { feed: feed.buffer, module: `${root}/src/javascript/index.js` } })
 	const consumed = await new Promise((resolve, reject) => {
 		worker.once('message', resolve)
 		worker.once('error', reject)
@@ -366,30 +472,139 @@ T.test("video feed validation", async (t) => {
 	const video = file.tracks.find((x) => x.type === 'video')
 	const audio = file.tracks.find((x) => x.type === 'audio')
 	const feed = M.createVideoFeed()
-	t.throws(() => file.attach(feed), /needs a video track/u)
-	t.throws(() => file.attach(feed, audio), /not an audio track|not a video track/u)
-	t.throws(() => file.attach(M.createFeed(), video), /not an audio track/u)
-	t.throws(() => M.createFeedReader(feed, { sampleRate: 48000 }), /not a feed/u)
-	t.throws(() => M.getPosition(feed), /not a feed/u)
-	t.throws(() => M.createVideoFeedReader(M.createFeed(), GRAY), /not a video feed/u)
-	t.throws(() => M.createVideoFeedReader(feed), /options/u)
-	t.throws(() => M.createVideoFeedReader(feed, { width: 4, height: 4 }), /invalid format/u)
-	t.throws(() => M.createVideoFeedReader(feed, { format: 'gray', height: 4 }), /width/u)
-	t.throws(() => M.createVideoFeedReader(feed, { ...GRAY, frames: 1 }), /frames/u)
-	t.equal(M.getFeedUserData(feed).length, M.getFeedUserData(M.createFeed()).length)
+	t.throwsWith(() => file.attachSilentFeed(feed), (error) => { t.ok((/needs a video track/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => audio.attachFeed(feed), (error) => { t.ok((/not an audio track|not a video track/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => video.attachFeed(M.createAudioFeed()), (error) => { t.ok((/not an audio track/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createAudioFeedReader(feed, { sampleRate: 48000 }), (error) => { t.ok((/not a feed/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.getAudioPosition(feed), (error) => { t.ok((/not a feed/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedReader(M.createAudioFeed(), GRAY), (error) => { t.ok((/not a video feed/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedReader(feed), (error) => { t.ok((/options/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedReader(feed, { width: 4, height: 4 }), (error) => { t.ok((/invalid format/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedReader(feed, { format: 'gray', height: 4 }), (error) => { t.ok((/width/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedReader(feed, { ...GRAY, frames: 1 }), (error) => { t.ok((/frames/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedSampler(M.createAudioFeed(), GRAY), (error) => { t.ok((/not a video feed/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedSampler(feed, { width: 4, height: 4 }), (error) => { t.ok((/invalid format/u).test(error.message), { message: error.message }) })
+	t.throwsWith(() => M.createVideoFeedReader(feed, { ...GRAY, width: 0 }), (error) => { t.ok(error instanceof RangeError) })
+	t.throwsWith(() => M.createVideoFeedReader(feed, { ...GRAY, width: 1.5 }), (error) => { t.ok(error instanceof TypeError) })
+	t.throwsWith(() => M.createVideoFeedReader(feed, { ...GRAY, frames: 1025 }), (error) => { t.equal({ name: error.name, message: error.message }, { name: 'RangeError', message: "frames must be an integer between 2 and 1024" }) })
+	t.throwsWith(() => M.createVideoFeedReader(feed, { ...GRAY, width: 100000, height: 100000 }), (error) => { t.equal({ name: error.name, message: error.message }, { name: 'RangeError', message: "width and height are too large" }) })
+
+	const sampler = M.createVideoFeedSampler(M.createVideoFeed(), GRAY)
+	t.throwsWith(() => sampler.at({}), (error) => { t.ok((/time/u).test(error.message), { message: error.message }) })
+	for (const position of [ undefined, null, 5 ]) {
+		t.throwsWith(() => sampler.at(position), (error) => { t.equal({ position, name: error.name, message: error.message }, { position, name: 'TypeError', message: "position must be an object" }) })
+		t.throwsWith(() => sampler.wait(position), (error) => { t.equal({ position, name: error.name, message: error.message }, { position, name: 'TypeError', message: "position must be an object" }) })
+	}
+	t.throwsWith(() => sampler.at({ time: 0, file: 'x' }), (error) => { t.equal({ name: error.name, message: error.message }, { name: 'TypeError', message: "file must be a number" }) })
+	t.throwsWith(() => sampler.at({ time: 0, segment: 0.5 }), (error) => { t.ok((/segment/u).test(error.message), { message: error.message }) })
+	sampler.close()
 
 	const reader = M.createVideoFeedReader(feed, GRAY)
-	t.throws(() => reader.at({}), /time/u)
-	t.throws(() => reader.at({ time: 0, segment: 0.5 }), /segment/u)
-	file.attach(feed, video)
-	t.throws(() => file.attach(feed, video), /already attached to this file/u)
-	t.throws(() => video.createReader(), /already has a reader/u)
+	video.attachFeed(feed)
+	t.throwsWith(() => video.attachFeed(feed), (error) => { t.equal(error.code, 'ERR_TRACK_BUSY') })
+	t.throwsWith(() => video.createReader(), (error) => { t.equal(error.code, 'ERR_TRACK_BUSY') })
 	const other = await M.open(fixture('vp9.webm'))
-	t.throws(() => other.attach(feed, other.tracks[0]), /attached to another file/u)
-	file.detach(feed)
-	other.attach(feed, other.tracks[0])
+	t.throwsWith(() => other.tracks[0].attachFeed(feed), (error) => { t.equal(error.code, 'ERR_ALREADY_ATTACHED') })
+	feed.detach()
+	other.tracks[0].attachFeed(feed)
 	t.equal((await readNext(reader)).length, 20)
 	reader.close()
 	other.close()
 	file.close()
+})
+
+T.test("video feed reader read and wait can be aborted", async (t) => {
+	t.timeout(10e3)
+	const reason = new Error("stop")
+	const bytes = Fs.readFileSync(fixture('short-audio.webm'))
+	const half = bytes.length >> 1
+	const source = M.createByteSource({ size: bytes.length })
+	source.push(0, bytes.subarray(0, half))
+	const file = await M.open(source)
+	const feed = M.createVideoFeed()
+	const reader = M.createVideoFeedReader(feed, GRAY)
+	const sampler = M.createVideoFeedSampler(M.createVideoFeed(), GRAY)
+	await t.throwsWithAsync(() => reader.read({ signal: AbortSignal.abort(reason) }), (error) => { t.equal(error, reason) })
+	await t.throwsWithAsync(() => reader.wait({ signal: AbortSignal.abort(reason) }), (error) => { t.equal(error, reason) })
+	await t.throwsWithAsync(() => sampler.wait({ time: 0 }, { signal: AbortSignal.abort(reason) }), (error) => { t.equal(error, reason) })
+	t.throwsWith(() => reader.read({ signal: {} }), (error) => { t.ok(error instanceof TypeError) })
+	file.tracks.find((x) => x.type === 'video').attachFeed(feed)
+	const held = []
+	for (let frame = reader.tryRead(); frame; frame = reader.tryRead()) { held.push(frame) }
+	const controller = new AbortController()
+	const reading = reader.read({ signal: controller.signal })
+	await sleep(50)
+	controller.abort(reason)
+	await t.throwsWithAsync(() => reading, (error) => { t.equal(error, reason) })
+	for (const frame of held) { reader.release(frame) }
+	source.push(half, bytes.subarray(half))
+	source.end()
+	t.ok((await readNext(reader)).length > 0)
+	reader.close()
+	sampler.close()
+	file.close()
+})
+
+T.test("attach takes a thread option for video", async (t) => {
+	t.timeout(10e3)
+	for (const maxThreads of [ 1, 2, 4 ]) {
+		const file = await M.open(fixture('vp9.webm'))
+		const feed = M.createVideoFeed()
+		const reader = M.createVideoFeedReader(feed, GRAY)
+		file.tracks[0].attachFeed(feed, { maxThreads })
+		t.equal((await readNext(reader)).map((x) => x.number), Array.from({ length: 20 }, (_, i) => i), { maxThreads })
+		reader.close()
+		file.close()
+	}
+})
+
+T.test("attach rejects an invalid thread option as createReader does", async (t) => {
+	t.timeout(10e3)
+	const file = await M.open(fixture('short-audio.webm'))
+	const video = file.tracks.find((x) => x.type === 'video')
+	const audio = file.tracks.find((x) => x.type === 'audio')
+	const feed = M.createVideoFeed()
+	for (const [ maxThreads, type ] of [ [ 0, RangeError ], [ -1, RangeError ], [ 0.5, TypeError ], [ '2', TypeError ], [ null, TypeError ] ]) {
+		const expected = { maxThreads, name: type.name, message: "maxThreads must be a positive integer" }
+		t.throwsWith(() => video.attachFeed(feed, { maxThreads }), (error) => { t.equal({ maxThreads, name: error.name, message: error.message }, expected) })
+		t.throwsWith(() => video.createReader({ maxThreads }), (error) => { t.equal({ maxThreads, name: error.name, message: error.message }, expected) })
+	}
+	t.throwsWith(() => video.attachFeed(feed, null), (error) => { t.equal(error.message, "options must be an object") })
+	audio.attachFeed(M.createAudioFeed())
+	const reader = M.createVideoFeedReader(feed, GRAY)
+	video.attachFeed(feed, { maxThreads: 1 })
+	t.equal((await readNext(reader, 1)).length, 1)
+	reader.close()
+	file.close()
+})
+
+const attachedThreads = async (options) => {
+	const file = await M.open(fixture('vp9.webm'))
+	const feed = M.createVideoFeed()
+	const reader = M.createVideoFeedReader(feed, GRAY)
+	const before = threadCount()
+	let peak = 0
+	file.tracks[0].attachFeed(feed, options)
+	for (;;) {
+		const frame = await reader.read()
+		if (!frame) { break }
+		peak = Math.max(peak, threadCount() - before)
+		reader.release(frame)
+	}
+	reader.close()
+	file.close()
+	return peak
+}
+
+T.test("attach with maxThreads uses at most that many threads", async (t) => {
+	t.timeout(20e3)
+	if (process.platform !== 'linux') { return }
+	for (const maxThreads of [ 1, 2, 3, 4, 8 ]) {
+		const peak = await attachedThreads({ maxThreads })
+		t.ok(peak <= maxThreads, { maxThreads, peak })
+	}
+	if (Os.availableParallelism() > 2) {
+		const parallel = await attachedThreads()
+		t.ok(parallel > 2, { parallel })
+	}
 })

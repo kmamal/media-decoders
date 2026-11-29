@@ -1,139 +1,146 @@
 #include "feed.h"
 #include <map>
 #include <mutex>
-#include <limits>
 #include <algorithm>
+#include <random>
 
 namespace {
 
-struct Link {
-	const void *writer = nullptr;
-	std::function<void ()> wake_writer;
-	const void *reader = nullptr;
-	std::function<void ()> wake_reader;
-	FeedDataRef block;
-	uint64_t epoch = 0;
-};
+uint64_t
+makeTag ()
+{
+	std::random_device device;
+	uint64_t tag = 0;
+	while (tag == 0) { tag = (static_cast<uint64_t>(device()) << 32) | device(); }
+	return tag;
+}
 
+const uint64_t feed_tag = makeTag();
 std::atomic<uint64_t> next_feed_id { 1 };
+std::atomic<uint64_t> next_epoch { 1 };
 std::mutex hub_mutex;
-uint64_t next_epoch = 1;
-std::map<uint64_t, Link> hub;
-
-void
-eraseIfEmpty (std::map<uint64_t, Link>::iterator it)
-{
-	if (!it->second.writer && !it->second.reader) { hub.erase(it); }
-}
+std::map<uint64_t, FeedRef> hub;
 
 }
 
-bool
-FeedHub::setWriter (uint64_t id, const void *owner, std::function<void ()> wake)
+uint64_t
+FeedHub::tag ()
 {
+	return feed_tag;
+}
+
+uint64_t
+FeedHub::add (const FeedRef &feed)
+{
+	const uint64_t id = next_feed_id.fetch_add(1);
+	feed->control.id = id;
 	std::unique_lock<std::mutex> lock(hub_mutex);
-	Link &link = hub[id];
-	if (link.writer && link.writer != owner) { return false; }
-	link.writer = owner;
-	link.wake_writer = std::move(wake);
-	return true;
+	hub[id] = feed;
+	return id;
 }
 
-bool
-FeedHub::clearWriter (uint64_t id, const void *owner)
+FeedRef
+FeedHub::find (uint64_t id)
 {
 	std::unique_lock<std::mutex> lock(hub_mutex);
 	auto it = hub.find(id);
-	if (it == hub.end() || it->second.writer != owner) { return false; }
-	it->second.writer = nullptr;
-	it->second.wake_writer = nullptr;
-	eraseIfEmpty(it);
+	return it == hub.end() ? nullptr : it->second;
+}
+
+bool
+FeedHub::destroy (uint64_t id)
+{
+	std::unique_lock<std::mutex> lock(hub_mutex);
+	return hub.erase(id) > 0;
+}
+
+bool
+FeedState::setWriter (const void *owner, std::function<void ()> wake)
+{
+	std::unique_lock<std::mutex> lock(_targets_mutex);
+	if (_writer && _writer != owner) { return false; }
+	_writer = owner;
+	_wake_writer = std::move(wake);
+	return true;
+}
+
+bool
+FeedState::clearWriter (const void *owner)
+{
+	std::unique_lock<std::mutex> lock(_targets_mutex);
+	if (_writer != owner) { return false; }
+	_writer = nullptr;
+	_wake_writer = nullptr;
 	return true;
 }
 
 uint64_t
-nextFeedId ()
+FeedState::setReader (const void *owner, std::function<void ()> wake, FeedDataRef block)
 {
-	return next_feed_id.fetch_add(1);
+	const uint64_t epoch = next_epoch.fetch_add(1);
+	std::unique_lock<std::mutex> lock(_targets_mutex);
+	_reader = owner;
+	_wake_reader = std::move(wake);
+	_block = std::move(block);
+	_epoch = epoch;
+	return epoch;
 }
 
-uint64_t
-FeedHub::setReader (uint64_t id, const void *owner, std::function<void ()> wake, FeedDataRef block)
+void
+FeedState::clearReader (const void *owner)
 {
-	std::unique_lock<std::mutex> lock(hub_mutex);
-	Link &link = hub[id];
-	link.reader = owner;
-	link.wake_reader = std::move(wake);
-	link.block = std::move(block);
-	link.epoch = next_epoch++;
-	return link.epoch;
+	std::unique_lock<std::mutex> lock(_targets_mutex);
+	if (_reader != owner) { return; }
+	_reader = nullptr;
+	_wake_reader = nullptr;
+	_block = nullptr;
 }
 
 FeedDataRef
-FeedHub::block (uint64_t id, uint64_t *epoch)
+FeedState::block (uint64_t *epoch)
 {
-	std::unique_lock<std::mutex> lock(hub_mutex);
-	auto it = hub.find(id);
-	if (it == hub.end() || !it->second.block) { return nullptr; }
-	*epoch = it->second.epoch;
-	return it->second.block;
+	std::unique_lock<std::mutex> lock(_targets_mutex);
+	if (!_block) { return nullptr; }
+	*epoch = _epoch;
+	return _block;
 }
 
 void
-FeedHub::clearReader (uint64_t id, const void *owner)
+FeedState::wakeWriter ()
 {
-	std::unique_lock<std::mutex> lock(hub_mutex);
-	auto it = hub.find(id);
-	if (it == hub.end() || it->second.reader != owner) { return; }
-	it->second.reader = nullptr;
-	it->second.wake_reader = nullptr;
-	it->second.block = nullptr;
-	eraseIfEmpty(it);
+	std::unique_lock<std::mutex> lock(_targets_mutex);
+	if (_wake_writer) { _wake_writer(); }
 }
 
 void
-FeedHub::wakeWriter (uint64_t id)
+FeedState::wakeReader ()
 {
-	std::unique_lock<std::mutex> lock(hub_mutex);
-	auto it = hub.find(id);
-	if (it != hub.end() && it->second.wake_writer) { it->second.wake_writer(); }
+	std::unique_lock<std::mutex> lock(_targets_mutex);
+	if (_wake_reader) { _wake_reader(); }
 }
 
 void
-FeedHub::wakeReader (uint64_t id)
+FeedControl::writeError (int code, const std::string &message)
 {
-	std::unique_lock<std::mutex> lock(hub_mutex);
-	auto it = hub.find(id);
-	if (it != hub.end() && it->second.wake_reader) { it->second.wake_reader(); }
+	size_t length = std::min(message.size(), static_cast<size_t>(FEED_MESSAGE_SIZE - 1));
+	while (length > 0 && length < message.size() && (static_cast<unsigned char>(message[length]) & 0xc0) == 0x80) { length -= 1; }
+	seqWrite(writer_seq, [&] () {
+		error_code.store(code, std::memory_order_relaxed);
+		for (size_t i = 0; i < length; i++) { error_message[i].store(message[i], std::memory_order_relaxed); }
+		error_message[length].store(0, std::memory_order_relaxed);
+	});
 }
 
-
-bool
-findEntry (FeedHeader *header, double position, FeedEntry *entry, int64_t *next_index)
+int
+FeedControl::readError (std::string *message) const
 {
-	const int64_t count = header->log_count.load(std::memory_order_relaxed);
-	if (count <= 0) { return false; }
-	const int64_t oldest = std::max<int64_t>(0, count - FEED_LOG_SIZE);
-	int64_t found = oldest;
-	for (int64_t k = count - 1; k >= oldest; k--) {
-		if (static_cast<double>(header->log[k % FEED_LOG_SIZE].index.load(std::memory_order_relaxed)) <= position) {
-			found = k;
-			break;
-		}
-	}
-	const FeedLogEntry &source = header->log[found % FEED_LOG_SIZE];
-	entry->index = source.index.load(std::memory_order_relaxed);
-	entry->time = source.time.load(std::memory_order_relaxed);
-	entry->generation = source.generation.load(std::memory_order_relaxed);
-	entry->segment = source.segment.load(std::memory_order_relaxed);
-	entry->rate = source.rate.load(std::memory_order_relaxed);
-	entry->channels = source.channels.load(std::memory_order_relaxed);
-	entry->epoch = source.epoch.load(std::memory_order_relaxed);
-	entry->file = source.file.load(std::memory_order_relaxed);
-	entry->slot = found;
-	*next_index = found + 1 < count
-		? header->log[(found + 1) % FEED_LOG_SIZE].index.load(std::memory_order_relaxed)
-		: std::numeric_limits<int64_t>::max();
-	return true;
+	int32_t code = 0;
+	char buffer[FEED_MESSAGE_SIZE];
+	seqRead(writer_seq, [&] () {
+		code = error_code.load(std::memory_order_relaxed);
+		for (int i = 0; i < FEED_MESSAGE_SIZE; i++) { buffer[i] = error_message[i].load(std::memory_order_relaxed); }
+	});
+	buffer[FEED_MESSAGE_SIZE - 1] = 0;
+	*message = buffer;
+	return code;
 }
-

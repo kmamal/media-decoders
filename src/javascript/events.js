@@ -14,7 +14,7 @@ class Emitter extends EventEmitter {
 		const onNewListener = (type) => {
 			if (this._makeRetiredError) { throw this._makeRetiredError() }
 			if (!commonEvents.includes(type) && !validEvents.includes(type)) {
-				throw Object.assign(new Error("invalid event"), { type })
+				throw Object.assign(new TypeError("invalid event"), { type })
 			}
 		}
 		this._internalListeners.add(onNewListener)
@@ -62,7 +62,7 @@ class Emitter extends EventEmitter {
 	emit (type, ...args) {
 		const isCommon = commonEvents.includes(type)
 		if (!isCommon && !this._validEvents.includes(type)) {
-			throw Object.assign(new Error("invalid event"), { type })
+			throw Object.assign(new TypeError("invalid event"), { type })
 		}
 
 		let hadListeners = super.emit(type, ...args)

@@ -1,10 +1,9 @@
 import T from '@kmamal/testing'
 import Fs from 'node:fs'
 import Os from 'node:os'
+import { mock } from 'node:test'
 import M from '../src/javascript/index.js'
-import { pathToFileURL } from 'node:url'
-import { Worker } from 'node:worker_threads'
-import { root, fixture, sleep } from './helpers/common.mjs'
+import { fixture, sleep, truncate, wav } from './helpers/common.mjs'
 
 const FILES = {
 	'sine.mp3': { sampleRate: 44100, length: 44100, codec: 'mp3' },
@@ -31,7 +30,7 @@ const dominantFrequency = (channel, sampleRate) => {
 for (const [ name, { sampleRate, length, codec } ] of Object.entries(FILES)) {
 	T.test(`decodeAudio ${name}`, async (t) => {
 		t.timeout(10e3)
-		if (!M.decoders.includes(codec)) { return }
+		if (!M.availableCodecs.includes(codec)) { return }
 		const bytes = Fs.readFileSync(fixture(name))
 
 		const native = await M.decodeAudio(bytes)
@@ -57,30 +56,82 @@ T.test("decodeAudio stereo and shared memory", async (t) => {
 	t.equal(result.channels[0].length, 22050)
 })
 
-T.test("decodeAudio errors", async (t) => {
+T.test("decodeAudio channels and maxChannels", async (t) => {
+	t.timeout(10e3)
+	const path = fixture('stereo-f32.wav')
+	const stereo = await M.decodeAudio(path)
+	const mono = await M.decodeAudio(path, { channels: 1 })
+	t.equal(mono.channels.length, 1)
+	t.equal(mono.channels[0].length, stereo.channels[0].length)
+	t.equal((await M.decodeAudio(path, { maxChannels: 1 })).channels, mono.channels)
+	t.equal((await M.decodeAudio(path, { maxChannels: 4 })).channels, stereo.channels)
+	const quad = await M.decodeAudio(path, { channels: 4 })
+	t.equal(quad.channels.length, 4)
+	const interleaved = await M.decodeAudioInterleaved(path, { channels: 1 })
+	t.equal(interleaved.channels, 1)
+	t.equal(interleaved.data, mono.channels[0])
+})
+
+T.test("decodeAudio rejects an audio track without data", async (t) => {
+	t.timeout(10e3)
+	for (const decode of [ M.decodeAudio, M.decodeAudioInterleaved ]) {
+		await t.throwsWithAsync(() => decode(wav(44100, 0)), (error) => {
+			t.equal({ decode: decode.name, code: error.code, fatal: error.fatal }, { decode: decode.name, code: 'ERR_DECODE', fatal: true })
+		})
+	}
+})
+
+T.test("decodeAudio rejects files without audio", async (t) => {
 	t.timeout(10e3)
 	await t.throwsAsync(() => M.decodeAudio(Buffer.from('nothing to see here')))
 	await t.throwsAsync(() => M.decodeAudio(Fs.readFileSync(fixture('vp9.webm'))))
 	await t.throwsAsync(() => M.decodeAudio('not a buffer'))
-	t.throws(() => M.decodeAudio(Fs.readFileSync(fixture('sine.wav')), { sampleRate: 0 }))
 })
 
-T.test("byte source from shared memory", async (t) => {
-	t.timeout(10e3)
-	const bytes = Fs.readFileSync(fixture('vp9.webm'))
-	const shared = new Uint8Array(new SharedArrayBuffer(bytes.length))
-	shared.set(bytes)
-	const file = await M.open(shared)
-	t.equal(file.duration, 2)
-	file.close()
+T.test("decodeAudio rejects bad arguments", (t) => {
+	for (const [ option, type ] of [
+		[ { sampleRate: 0 }, RangeError ],
+		[ { sampleRate: 44100.5 }, TypeError ],
+		[ { start: -1 }, RangeError ],
+		[ { start: 0.5, end: 0.5 }, RangeError ],
+		[ { end: Infinity }, RangeError ],
+		[ { maxFrames: 0 }, RangeError ],
+		[ { channels: 0 }, RangeError ],
+		[ { channels: 513 }, RangeError ],
+		[ { channels: 1.5 }, TypeError ],
+		[ { maxChannels: 0 }, RangeError ],
+		[ { maxChannels: '2' }, TypeError ],
+		[ { channels: 2, maxChannels: 2 }, TypeError ],
+		[ { selectTrack: 1 }, TypeError ],
+		[ { selectTrack: '1' }, TypeError ],
+		[ { signal: {} }, TypeError ],
+	]) {
+		for (const decode of [ M.decodeAudio, M.decodeAudioInterleaved ]) {
+			t.throwsWith(() => decode(fixture('sine.wav'), option), (error) => { t.equal({ decode: decode.name, option, name: error.name }, { decode: decode.name, option, name: type.name }) })
+		}
+	}
+	t.throws(() => M.decodeAudio(new URL('https://example.com/a.wav')))
+	t.throws(() => M.decodeAudioInterleaved(new URL('https://example.com/a.wav')))
 })
 
-T.test("decodeAudio rejects output longer than maxLength", async (t) => {
+T.test("decodeAudio rejects output longer than maxFrames", async (t) => {
 	const bytes = Fs.readFileSync(fixture('sine.wav'))
-	const decoded = await M.decodeAudio(bytes, { sampleRate: 48000, maxLength: 48000 })
+	const decoded = await M.decodeAudio(bytes, { sampleRate: 48000, maxFrames: 48000 })
 	t.equal(decoded.channels[0].length, 48000)
-	await t.throwsAsync(() => M.decodeAudio(bytes, { sampleRate: 48000, maxLength: 47999 }))
-	t.throws(() => M.decodeAudio(bytes, { sampleRate: 8000, maxLength: 0 }))
+	await t.throwsWithAsync(() => M.decodeAudio(bytes, { sampleRate: 48000, maxFrames: 47999 }), (error) => { t.equal(error.code, 'ERR_TOO_LONG') })
+	await t.throwsWithAsync(() => M.decodeAudio(bytes, { sampleRate: null }), (error) => { t.ok(error instanceof TypeError) })
+	await t.throwsWithAsync(() => M.decodeAudio(bytes, { signal: null }), (error) => { t.ok(error instanceof TypeError) })
+	const unknown = Fs.readFileSync(fixture('unknown-duration.mkv'))
+	t.equal((await M.decodeAudio(unknown, { maxFrames: 44100 })).channels[0].length, 44100)
+	await t.throwsWithAsync(() => M.decodeAudio(unknown, { maxFrames: 44099 }), (error) => { t.equal(error.code, 'ERR_TOO_LONG') })
+})
+
+T.test("decodeAudio past the end gives empty data", async (t) => {
+	t.timeout(10e3)
+	const channels = await M.decodeAudio(fixture('stereo-f32.wav'), { start: 5 })
+	t.equal(channels.channels.map((channel) => channel.length), [ 0, 0 ])
+	const interleaved = await M.decodeAudioInterleaved(fixture('stereo-f32.wav'), { start: 5, end: 6 })
+	t.equal({ channels: interleaved.channels, length: interleaved.data.length }, { channels: 2, length: 0 })
 })
 
 T.test("decodeAudio start and end", async (t) => {
@@ -104,30 +155,25 @@ T.test("decodeAudio start and end", async (t) => {
 	}
 })
 
-T.test("decodeAudio start and end with maxLength, and decodeAudioInterleaved", async (t) => {
+T.test("decodeAudio start and end with maxFrames, and decodeAudioInterleaved", async (t) => {
 	t.timeout(10e3)
 	const bytes = Fs.readFileSync(fixture('stereo-f32.wav'))
-	const part = await M.decodeAudio(bytes, { sampleRate: 48000, start: 0.5, end: 0.75, maxLength: 12000 })
+	const part = await M.decodeAudio(bytes, { sampleRate: 48000, start: 0.5, end: 0.75, maxFrames: 12000 })
 	t.equal(part.channels[0].length, 12000)
-	await t.throwsAsync(() => M.decodeAudio(bytes, { sampleRate: 48000, start: 0.5, end: 0.75, maxLength: 11999 }))
-	await t.throwsAsync(() => M.decodeAudio(bytes, { sampleRate: 48000, start: 0.5, maxLength: 23999 }))
+	await t.throwsWithAsync(() => M.decodeAudio(bytes, { sampleRate: 48000, start: 0.5, end: 0.75, maxFrames: 11999 }), (error) => { t.equal(error.code, 'ERR_TOO_LONG') })
+	await t.throwsWithAsync(() => M.decodeAudio(bytes, { sampleRate: 48000, start: 0.5, maxFrames: 23999 }), (error) => { t.equal(error.code, 'ERR_TOO_LONG') })
 	const interleaved = await M.decodeAudioInterleaved(bytes, { sampleRate: 48000, start: 0.5, end: 0.75 })
 	t.equal(interleaved.data.length, 24000)
 	t.equal(interleaved.data[0], part.channels[0][0])
 	t.equal(interleaved.data[1], part.channels[1][0])
-	t.throws(() => M.decodeAudio(bytes, { sampleRate: 48000, start: -1 }))
-	t.throws(() => M.decodeAudio(bytes, { sampleRate: 48000, start: 0.5, end: 0.5 }))
-	t.throws(() => M.decodeAudio(bytes, { sampleRate: 48000, end: Infinity }))
 })
 
-T.test("decodeAudio from a path, a URL and a byte source", async (t) => {
+T.test("decodeAudio from a path and a byte source", async (t) => {
 	t.timeout(10e3)
 	const bytes = Fs.readFileSync(fixture('stereo-f32.wav'))
 	const expected = await M.decodeAudio(bytes, { sampleRate: 48000, start: 0.25, end: 0.5 })
 	const fromPath = await M.decodeAudio(fixture('stereo-f32.wav'), { sampleRate: 48000, start: 0.25, end: 0.5 })
-	const fromUrl = await M.decodeAudio(pathToFileURL(fixture('stereo-f32.wav')), { sampleRate: 48000, start: 0.25, end: 0.5 })
 	t.equal(fromPath.channels, expected.channels)
-	t.equal(fromUrl.channels, expected.channels)
 
 	const source = M.createByteSource({ size: bytes.length })
 	const promise = M.decodeAudio(source, { sampleRate: 48000, start: 0.25, end: 0.5 })
@@ -139,8 +185,10 @@ T.test("decodeAudio from a path, a URL and a byte source", async (t) => {
 	t.equal((await promise).channels, expected.channels)
 	source.close()
 
-	await t.throwsAsync(() => M.decodeAudio(fixture('missing.wav')))
-	t.throws(() => M.decodeAudio(new URL('https://example.com/a.wav')))
+	await t.throwsWithAsync(() => M.decodeAudio(fixture('missing.wav')), (error) => {
+		t.equal(error.code, 'ERR_OPEN')
+		t.equal(error.errno, -2)
+	})
 	const failing = M.createByteSource()
 	const failed = M.decodeAudio(failing)
 	failing.fail('network down')
@@ -149,12 +197,29 @@ T.test("decodeAudio from a path, a URL and a byte source", async (t) => {
 	t.throws(() => M.decodeAudio(failing))
 })
 
+T.test("decodeAudio rejects with the file's own error", async (t) => {
+	t.timeout(10e3)
+	const bytes = Fs.readFileSync(fixture('sine.webm'))
+	const source = M.createByteSource({ size: bytes.length })
+	source.push(0, bytes.subarray(0, 600))
+	const promise = M.decodeAudio(source)
+	await sleep(300)
+	source.fail('network down')
+	await t.throwsWithAsync(() => promise, (error) => {
+		t.equal(error.message, "network down")
+		t.equal(error.code, 'ERR_DECODE')
+		t.equal(error.errno, -5)
+		t.equal(error.fatal, true)
+		t.equal(error.track, null)
+	})
+})
+
 const readerSamples = async (name, sampleRate) => {
-	const file = await M.open(fixture(name))
+	const file = await M.open(typeof name === 'string' ? fixture(name) : name)
 	const reader = file.tracks.find((x) => x.type === 'audio').createReader({ sampleRate })
 	const channels = Array.from({ length: reader.channels }, () => [])
 	for (;;) {
-		const block = await reader.readChannels(0.3)
+		const block = await reader.readChannels(16384)
 		if (!block) { break }
 		block.channels.forEach((samples, index) => { channels[index].push(...samples) })
 	}
@@ -171,7 +236,7 @@ for (const [ name, codec ] of [
 ]) {
 	T.test(`decodeAudio matches an audio reader for ${name}`, async (t) => {
 		t.timeout(10e3)
-		if (!M.decoders.includes(codec)) { return }
+		if (!M.availableCodecs.includes(codec)) { return }
 		const bytes = Fs.readFileSync(fixture(name))
 		for (const sampleRate of [ undefined, 48000 ]) {
 			const decoded = await M.decodeAudio(bytes, { sampleRate })
@@ -180,6 +245,105 @@ for (const [ name, codec ] of [
 		}
 	})
 }
+
+T.test("decodeAudioInterleaved", async (t) => {
+	t.timeout(10e3)
+	const bytes = Fs.readFileSync(fixture('stereo-f32.wav'))
+	const planar = await M.decodeAudio(bytes, { sampleRate: 48000 })
+	const interleaved = await M.decodeAudioInterleaved(bytes, { sampleRate: 48000 })
+	t.equal(interleaved.sampleRate, 48000)
+	t.equal(interleaved.channels, 2)
+	t.equal(interleaved.data.length, planar.channels[0].length * 2)
+	let same = true
+	for (let i = 0; i < planar.channels[0].length; i++) {
+		if (interleaved.data[2 * i] !== planar.channels[0][i] || interleaved.data[2 * i + 1] !== planar.channels[1][i]) { same = false }
+	}
+	t.ok(same)
+})
+
+T.test("decodeAudio takes the bytes before it returns", async (t) => {
+	t.timeout(30e3)
+	const bytes = Fs.readFileSync(fixture('stereo-f32.wav'))
+	const expected = await M.decodeAudio(bytes)
+	const detach = (buffer) => { structuredClone(buffer, { transfer: [ buffer ] }) }
+	const decodes = Array.from({ length: Os.availableParallelism() + 2 }, () => {
+		const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+		const promise = M.decodeAudio(buffer)
+		detach(buffer)
+		return promise
+	})
+	for (const result of await Promise.all(decodes)) {
+		t.equal(result.channels[0].length, expected.channels[0].length)
+	}
+})
+
+const watchTransfers = async (fn) => {
+	const transfer = ArrayBuffer.prototype.transfer
+	const calls = []
+	const spy = mock.method(ArrayBuffer.prototype, 'transfer', function watchedTransfer (length) {
+		calls.push({ from: this.byteLength, to: length })
+		return transfer.call(this, length)
+	})
+	try {
+		return { result: await fn(), calls }
+	}
+	finally {
+		spy.mock.restore()
+	}
+}
+
+T.test("decodeAudio doesn't resize its output when the duration is exact", async (t) => {
+	t.timeout(10e3)
+	for (const name of [ 'sine.wav', 'sine.ogg', 'sine.flac', 'sine.mp3' ]) {
+		const bytes = Fs.readFileSync(fixture(name))
+		for (const sampleRate of [ undefined, 48000 ]) {
+			for (const [ start, end ] of [ [ 0, undefined ], [ 0.25, 0.5 ], [ 0.5, undefined ] ]) {
+				const options = { sampleRate, start, end }
+				const { result, calls } = await watchTransfers(() => M.decodeAudio(bytes, options))
+				const rate = result.sampleRate
+				t.equal(result.channels[0].length, Math.round((end ?? 1) * rate) - Math.round(start * rate), { name, ...options })
+				t.equal(calls, [], { name, ...options })
+				const interleaved = await watchTransfers(() => M.decodeAudioInterleaved(bytes, options))
+				t.equal(interleaved.result.data.length, result.channels[0].length * result.channels.length)
+				t.equal(interleaved.calls, [], { name, ...options })
+			}
+		}
+	}
+})
+
+T.test("decodeAudio only shrinks its output when the duration is too long", async (t) => {
+	t.timeout(10e3)
+	const bytes = Fs.readFileSync(fixture('sine.opus'))
+	for (const start of [ 0, 0.5 ]) {
+		const { result, calls } = await watchTransfers(() => M.decodeAudio(bytes, { start }))
+		t.equal(result.channels[0].length, 48000 - start * 48000)
+		t.ok(calls.length > 0)
+		t.ok(calls.every(({ from, to }) => to < from), { start, calls })
+	}
+})
+
+T.test("decodeAudio grows its output when the duration is too short", async (t) => {
+	t.timeout(10e3)
+	const once = Fs.readFileSync(fixture('sine.ogg'))
+	const bytes = Buffer.concat([ once, once ])
+	const file = await M.open(bytes)
+	t.equal(file.duration, 1)
+	file.close()
+	for (const sampleRate of [ undefined, 48000 ]) {
+		const { result, calls } = await watchTransfers(() => M.decodeAudio(bytes, { sampleRate }))
+		const rate = result.sampleRate
+		const channels = await readerSamples(bytes, rate)
+		t.ok(channels[0].length > 1.5 * rate)
+		t.equal(result.channels, channels, { sampleRate })
+		t.ok(calls.some(({ from, to }) => to > from), { sampleRate })
+		const from = Math.round(0.5 * rate)
+		const part = await M.decodeAudio(bytes, { sampleRate, start: 0.5 })
+		t.equal(part.channels, channels.map((channel) => channel.subarray(from)), { sampleRate })
+		const interleaved = await M.decodeAudioInterleaved(bytes, { sampleRate })
+		t.equal(interleaved.data.length, channels[0].length * channels.length)
+		t.equal(interleaved.data.filter((_, index) => index % channels.length === 0), channels[0])
+	}
+})
 
 T.test("decodeAudio fills in a track that starts late", async (t) => {
 	t.timeout(10e3)
@@ -199,6 +363,23 @@ T.test("decodeAudio places vorbis samples at their timestamps", async (t) => {
 	t.ok(error < 0.05, { error })
 })
 
+T.test("decodeAudio decodes vorbis in webm like in ogg", async (t) => {
+	t.timeout(10e3)
+	const ogg = (await M.decodeAudio(fixture('chirp.ogg'))).channels[0]
+	const webm = (await M.decodeAudio(fixture('chirp.webm'))).channels[0]
+	const errorAt = (offset) => {
+		let error = 0
+		for (let i = 0; i < ogg.length; i++) { error = Math.max(error, Math.abs(webm[i + offset] - ogg[i])) }
+		return error
+	}
+	let best = 0
+	for (let offset = 1; offset + ogg.length <= webm.length; offset++) {
+		if (errorAt(offset) < errorAt(best)) { best = offset }
+	}
+	t.equal(webm.length - best, ogg.length)
+	t.equal(errorAt(best), 0)
+})
+
 T.test("decodeAudio seeks to start", async (t) => {
 	t.timeout(10e3)
 	const bytes = Fs.readFileSync(fixture('chirp.ogg'))
@@ -215,56 +396,73 @@ T.test("decodeAudio seeks to start", async (t) => {
 	}
 })
 
-T.test("an audio reader matches decodeAudio after a seek back", async (t) => {
+T.test("decodeAudio selectTrack option", async (t) => {
 	t.timeout(10e3)
-	const { sampleRate, channels } = await M.decodeAudio(fixture('chirp.ogg'))
-	const file = await M.open(fixture('chirp.ogg'))
-	const reader = file.tracks.find((x) => x.type === 'audio').createReader()
-	await reader.readChannels(2.5)
-	const segment = file.seek(1.5)
-	let block
-	do { block = await reader.readChannels(0.5) } while (block.segment !== segment)
-	const from = Math.round(block.timestamp * sampleRate)
-	t.equal(block.channels[0], channels[0].subarray(from, from + block.frames))
-	file.close()
+	const expected = (await M.decodeAudio(fixture('sine.wav'))).channels[0]
+	const maxDifference = (a, b) => a.reduce((max, x, i) => Math.max(max, Math.abs(x - b[i])), 0)
+	const first = (await M.decodeAudio(fixture('two-audio.mov'))).channels[0]
+	const second = (await M.decodeAudio(fixture('two-audio.mov'), { selectTrack: (tracks) => tracks[1] })).channels[0]
+	t.ok(maxDifference(first, expected) < 1e-3)
+	t.ok(maxDifference(second, expected.map((x) => -x)) < 1e-3)
+	t.ok(maxDifference((await M.decodeAudio(fixture('two-audio.mov'), { selectTrack: (tracks) => tracks[0] })).channels[0], expected) < 1e-3)
+	t.ok((await M.decodeAudio(fixture('late-audio.mkv'))).channels[0].length > 0)
+	const seen = []
+	const record = (tracks) => {
+		seen.push(tracks.map((x) => x.index))
+		return tracks[0]
+	}
+	t.ok((await M.decodeAudio(fixture('late-audio.mkv'), { selectTrack: record })).channels[0].length > 0)
+	t.equal(seen, [ [ 1 ] ])
+	const select = () => { throw new Error("called") }
+	await t.throwsWithAsync(() => M.decodeAudio(fixture('vp9.webm'), { selectTrack: select }), (error) => {
+		t.equal({ code: error.code, message: error.message }, { code: 'ERR_NO_TRACK', message: "no audio track" })
+	})
 })
 
-const LONG_DECODE = `
-	const { parentPort } = require('node:worker_threads')
-	const M = require(${JSON.stringify(`${root}/src/javascript/index.js`)})
-	const frames = 600 * 44100
-	const bytes = Buffer.alloc(44 + frames * 2)
-	bytes.write('RIFF', 0)
-	bytes.writeUInt32LE(36 + frames * 2, 4)
-	bytes.write('WAVEfmt ', 8)
-	bytes.writeUInt32LE(16, 16)
-	bytes.writeUInt16LE(1, 20)
-	bytes.writeUInt16LE(1, 22)
-	bytes.writeUInt32LE(44100, 24)
-	bytes.writeUInt32LE(88200, 28)
-	bytes.writeUInt16LE(2, 32)
-	bytes.writeUInt16LE(16, 34)
-	bytes.write('data', 36)
-	bytes.writeUInt32LE(frames * 2, 40)
-	const source = M.createByteSource({ size: bytes.length })
-	source.push(0, bytes)
-	source.end()
-`
+T.test("decodeAudio picks the track that FFmpeg picks", async (t) => {
+	t.timeout(10e3)
+	const maxDifference = (a, b) => a.reduce((max, x, i) => Math.max(max, Math.abs(x - b[i])), 0)
+	const commentary = (await M.decodeAudio(fixture('tagged-tracks.mkv'), { selectTrack: (tracks) => tracks[0] })).channels[0]
+	const chosen = (await M.decodeAudio(fixture('tagged-tracks.mkv'))).channels[0]
+	t.ok(maxDifference(chosen, commentary.map((x) => -x)) < 1e-3)
+})
 
-const runWorker = (script) => {
-	const worker = new Worker(script, { eval: true })
-	const started = new Promise((resolve) => { worker.once('message', resolve) })
-	const exited = new Promise((resolve) => {
-		worker.once('exit', () => { resolve(performance.now()) })
+T.test("decodeAudio selectTrack function", async (t) => {
+	t.timeout(10e3)
+	const path = fixture('tagged-tracks.mkv')
+	const expected = (await M.decodeAudio(path, { selectTrack: (tracks) => tracks[0] })).channels[0]
+	const seen = []
+	const byTrack = await M.decodeAudio(path, {
+		selectTrack: (tracks) => {
+			seen.push(tracks.map((x) => x.index))
+			return tracks.find((x) => x.language === 'eng')
+		},
 	})
-	return { worker, started, exited }
-}
+	t.equal(seen, [ [ 2, 3 ] ])
+	t.equal(byTrack.channels[0], expected)
+	for (const result of [ undefined, null ]) {
+		await t.throwsWithAsync(() => M.decodeAudio(path, { selectTrack: () => result }), (error) => {
+			t.equal({ result, code: error.code, message: error.message }, { result, code: 'ERR_NO_TRACK', message: "no audio track was chosen" })
+		})
+	}
+	for (const result of [ 'x', 2, {} ]) {
+		await t.throwsWithAsync(() => M.decodeAudio(path, { selectTrack: () => result }), (error) => {
+			t.equal({ result, name: error.name, message: error.message }, { result, name: 'TypeError', message: "selectTrack must return one of the given audio tracks" })
+		})
+	}
+	const other = await M.open(path)
+	for (const track of [ other.tracks[2], other.tracks[0] ]) {
+		await t.throwsWithAsync(() => M.decodeAudio(path, { selectTrack: () => track }), (error) => { t.equal(error.name, 'TypeError') })
+	}
+	other.close()
+	const reason = new Error("stop")
+	const fail = () => { throw reason }
+	await t.throwsWithAsync(() => M.decodeAudio(path, { selectTrack: fail }), (error) => { t.equal(error, reason) })
+})
 
 T.test("decodeAudio can be aborted", async (t) => {
 	t.timeout(10e3)
 	const bytes = Fs.readFileSync(fixture('sine.wav'))
-	t.throwsWith(() => M.decodeAudio(bytes, { signal: {} }), (error) => { t.ok(error instanceof TypeError) })
-
 	const reason = new Error("stop")
 	const source = M.createByteSource({ size: bytes.length })
 	await t.throwsWithAsync(() => M.decodeAudio(source, { signal: AbortSignal.abort(reason) }), (error) => { t.equal(error, reason) })
@@ -291,72 +489,34 @@ T.test("decodeAudio can be aborted", async (t) => {
 	t.equal((await M.decodeAudio(bytes)).channels[0].length, 44100)
 })
 
-T.test("an aborted decode stops decoding", async (t) => {
-	t.timeout(20e3)
-	const time = async (abort) => {
-		const { started, exited } = runWorker(`${LONG_DECODE}
-			const controller = new AbortController()
-			M.decodeAudio(bytes, { sampleRate: 48000, signal: controller.signal }).catch(() => {})
-			M.decodeAudio(source, { sampleRate: 48000, signal: controller.signal }).catch(() => {})
-			parentPort.postMessage(0)
-			if (${abort}) { setTimeout(() => { controller.abort() }, 20) }
-		`)
-		await started
-		const from = performance.now()
-		return await exited - from
-	}
-	const full = await time(false)
-	const aborted = await time(true)
-	t.ok(aborted < full / 4, { full, aborted })
-})
-
-T.test("terminating a worker stops its decodes", async (t) => {
-	t.timeout(20e3)
-	const { worker, started } = runWorker(`${LONG_DECODE}
-		M.decodeAudio(bytes, { sampleRate: 48000 })
-		M.decodeAudio(source, { sampleRate: 48000 })
-		parentPort.postMessage(0)
-	`)
-	await started
-	await sleep(20)
-	const from = performance.now()
-	await worker.terminate()
-	t.ok(performance.now() - from < 100, performance.now() - from)
-	await sleep(1500)
-})
-
-T.test("decodeAudio track option", async (t) => {
+T.test("decodeAudio decodes past errors", async (t) => {
 	t.timeout(10e3)
-	const expected = (await M.decodeAudio(fixture('sine.wav'))).channels[0]
-	const maxDifference = (a, b) => a.reduce((max, x, i) => Math.max(max, Math.abs(x - b[i])), 0)
-	const first = (await M.decodeAudio(fixture('two-audio.mov'))).channels[0]
-	const second = (await M.decodeAudio(fixture('two-audio.mov'), { track: 1 })).channels[0]
-	t.ok(maxDifference(first, expected) < 1e-3)
-	t.ok(maxDifference(second, expected.map((x) => -x)) < 1e-3)
-	t.ok(maxDifference((await M.decodeAudio(fixture('two-audio.mov'), { track: 0 })).channels[0], expected) < 1e-3)
-	t.ok((await M.decodeAudio(fixture('late-audio.mkv'))).channels[0].length > 0)
-	for (const track of [ 0, 5 ]) {
-		await t.throwsWithAsync(() => M.decodeAudio(fixture('late-audio.mkv'), { track }), (error) => {
-			t.equal(error.message, `unable to decode audio data: track ${track} is not an audio track`)
-		})
-	}
-	for (const track of [ -1, 1.5, '1' ]) {
-		t.throwsWith(() => M.decodeAudio(fixture('sine.wav'), { track }), (error) => { t.ok(error instanceof TypeError) })
-	}
+	const { channels, sampleRate } = await M.decodeAudio(truncate('sine.flac', 0.5))
+	t.ok(channels[0].length > sampleRate * 0.1)
 })
 
-const threadCount = () => Number(Fs.readFileSync('/proc/self/status', 'utf8').match(/^Threads:\s+(?<count>\d+)/mu).groups.count)
+T.test("decodeAudio keeps the audio before a failing source", async (t) => {
+	t.timeout(10e3)
+	const bytes = Fs.readFileSync(fixture('stereo-f32.wav'))
+	const full = await M.decodeAudio(bytes)
+	const source = M.createByteSource({ size: bytes.length })
+	source.push(0, bytes.subarray(0, bytes.length >> 1))
+	const promise = M.decodeAudio(source)
+	await sleep(50)
+	source.fail("network down")
+	const { channels } = await promise
+	t.ok(channels[0].length > full.sampleRate * 0.2)
+	t.ok(channels[0].length < full.channels[0].length)
+	t.equal(channels[0], full.channels[0].subarray(0, channels[0].length))
+})
 
-T.test("many decodes share a bounded set of threads", async (t) => {
-	t.timeout(30e3)
-	const bytes = Fs.readFileSync(fixture('sine.mp3'))
-	const count = 200
-	const before = process.platform === 'linux' ? threadCount() : 0
-	const promises = Array.from({ length: count }, () => M.decodeAudio(bytes))
-	if (process.platform === 'linux') {
-		const started = threadCount() - before
-		t.ok(started <= Os.availableParallelism(), { started })
-	}
-	const results = await Promise.all(promises)
-	t.ok(results.every((result) => result.channels[0].length === 44100))
+T.test("decodeAudio closes its byte source", async (t) => {
+	t.timeout(10e3)
+	const bytes = Fs.readFileSync(fixture('sine.wav'))
+	const source = M.createByteSource({ size: bytes.length })
+	source.push(0, bytes)
+	source.end()
+	const result = await M.decodeAudio(source)
+	t.equal(result.channels[0].length, 44100)
+	t.ok(source.closed)
 })

@@ -1,6 +1,7 @@
 {
     'variables': {
         'werror%': 0,
+        'sanitize%': '',
     },
     'targets': [
         {
@@ -10,18 +11,26 @@
                 'src/native/byte-source.cpp',
                 'src/native/file-core.cpp',
                 'src/native/file-binding.cpp',
+                'src/native/file-info.cpp',
+                'src/native/log-capture.cpp',
                 'src/native/codec.cpp',
+                'src/native/packet-decoder.cpp',
                 'src/native/track.cpp',
                 'src/native/video-track.cpp',
                 'src/native/audio-track.cpp',
                 'src/native/silent-track.cpp',
                 'src/native/audio-pipeline.cpp',
                 'src/native/video-output.cpp',
-                'src/native/feed-writer.cpp',
+                'src/native/feed-link.cpp',
+                'src/native/audio-feed-writer.cpp',
                 'src/native/feed.cpp',
-                'src/native/feed-reader.cpp',
+                'src/native/feed-binding.cpp',
+                'src/native/audio-feed.cpp',
+                'src/native/audio-feed-reader-core.cpp',
+                'src/native/audio-feed-reader.cpp',
                 'src/native/video-feed.cpp',
                 'src/native/video-feed-writer.cpp',
+                'src/native/video-feed-reader-core.cpp',
                 'src/native/video-feed-reader.cpp',
                 'src/native/media-input.cpp',
                 'src/native/resampler.cpp',
@@ -49,6 +58,21 @@
                                 'WarnAsError': 'true',
                             },
                         },
+                    }
+                ],
+                [
+                    'sanitize != ""', {
+                        'cflags': ['-fsanitize=<(sanitize)', '-fno-omit-frame-pointer', '-g'],
+                        'ldflags': ['-fsanitize=<(sanitize)'],
+                        'xcode_settings': {
+                            'OTHER_CFLAGS': ['-fsanitize=<(sanitize)', '-fno-omit-frame-pointer', '-g'],
+                            'OTHER_LDFLAGS': ['-fsanitize=<(sanitize)'],
+                        },
+                    }
+                ],
+                [
+                    'sanitize == "thread" and OS != "mac" and OS != "win"', {
+                        'cflags': ['-Wno-tsan'],
                     }
                 ],
                 [

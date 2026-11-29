@@ -1,28 +1,41 @@
-const { bindings } = require('./common')
+const { bindings, codedError, checkOptions, checkInteger } = require('./common')
 const { Emitter } = require('./events')
+
+const closedError = () => codedError('ERR_SOURCE_CLOSED', "the byte source is closed")
+
+const checkOffset = (value, name) => {
+	checkInteger(value, `${name} must be a non-negative integer`, (x) => x >= 0 && Number.isSafeInteger(x))
+}
+
+const checkLimit = (value, name) => {
+	checkInteger(value, `${name} must be a positive integer`, (x) => x > 0 && Number.isSafeInteger(x))
+}
 
 
 class ByteSource extends Emitter {
 	constructor (options = {}) {
+		checkOptions(options)
+		const { size, window } = options
+		if (size !== undefined) { checkOffset(size, 'size') }
+		let limits = null
+		if (window !== undefined) {
+			if (window === null || typeof window !== 'object') { throw new TypeError("window must be an object") }
+			const { ahead = 16 * 1024 * 1024, behind = 4 * 1024 * 1024 } = window
+			checkLimit(ahead, 'window.ahead')
+			checkLimit(behind, 'window.behind')
+			limits = Object.freeze({ ahead, behind })
+		}
 		super([ 'request', 'drain', 'close' ])
-		const {
-			size,
-			randomAccess = false,
-			aheadLimit = 16 * 1024 * 1024,
-			behindLimit = 4 * 1024 * 1024,
-		} = options
 
 		this._drainWaiters = []
 		const ref = new WeakRef(this)
-		this._native = new bindings.ByteSource({
-			size: Number.isFinite(size) ? size : undefined,
-			randomAccess: Boolean(randomAccess),
-			aheadLimit,
-			behindLimit,
-		}, () => { ref.deref()?._onNotify() })
-		this.randomAccess = Boolean(randomAccess)
-		this.closed = false
+		this._native = new bindings.ByteSource({ size, window: limits }, () => { ref.deref()?._onNotify() })
+		this.window = limits
+		this._closed = false
+		this._closeCalled = false
 	}
+
+	get closed () { return this._closed }
 
 	_onNotify () {
 		if (this.closed) { return }
@@ -35,40 +48,45 @@ class ByteSource extends Emitter {
 	_resolveDrain () {
 		const waiters = this._drainWaiters
 		this._drainWaiters = []
-		for (const resolve of waiters) { resolve() }
+		for (const { resolve } of waiters) { resolve() }
 	}
 
 	push (offset, bytes) {
-		if (this.closed) { return false }
-		const view = ArrayBuffer.isView(bytes)
-			? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-			: new Uint8Array(bytes)
+		checkOffset(offset, 'offset')
+		let view
+		if (ArrayBuffer.isView(bytes)) { view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) }
+		else if (bytes instanceof ArrayBuffer || bytes instanceof SharedArrayBuffer) { view = new Uint8Array(bytes) }
+		else { throw new TypeError("bytes must be an ArrayBuffer or an ArrayBufferView") }
+		if (this.closed) { throw closedError() }
 		return this._native.push(offset, view)
 	}
 
 	drain () {
-		if (this.closed) { return Promise.resolve() }
-		return new Promise((resolve) => { this._drainWaiters.push(resolve) })
+		if (this.closed) { return Promise.reject(closedError()) }
+		return new Promise((resolve, reject) => { this._drainWaiters.push({ resolve, reject }) })
 	}
 
 	restart (offset) {
-		if (this.closed) { return }
+		checkOffset(offset, 'offset')
+		if (this.closed) { throw closedError() }
 		this._native.restart(offset)
 		this._resolveDrain()
 	}
 
 	end () {
-		if (this.closed) { return }
+		if (this.closed) { throw closedError() }
 		this._native.end()
 	}
 
 	fail (message) {
-		if (this.closed) { return }
-		this._native.fail(String(message || 'error'))
+		if (message !== undefined && typeof message !== 'string') { throw new TypeError("message must be a string") }
+		if (this.closed) { throw closedError() }
+		this._native.fail(message || 'error')
 	}
 
 	setSize (size) {
-		if (this.closed) { return }
+		checkOffset(size, 'size')
+		if (this.closed) { throw closedError() }
 		this._native.setSize(size)
 	}
 
@@ -84,11 +102,19 @@ class ByteSource extends Emitter {
 	}
 
 	close () {
+		if (this._closeCalled) { throw closedError() }
+		this._closeCalled = true
+		this._close()
+	}
+
+	_close () {
 		if (this.closed) { return }
-		this.closed = true
+		this._closed = true
 		this._native.close()
-		this._resolveDrain()
-		this._retire(() => new Error("the byte source is closed"))
+		const waiters = this._drainWaiters
+		this._drainWaiters = []
+		for (const { reject } of waiters) { reject(closedError()) }
+		this._retire(closedError)
 		this._tryEmit('close', { type: 'close' })
 	}
 }
@@ -98,12 +124,8 @@ const createByteSource = (options) => new ByteSource(options)
 
 const parseSource = (source) => {
 	if (typeof source === 'string') { return { input: source, byteSource: null } }
-	if (source instanceof URL) {
-		if (source.protocol !== 'file:') { throw new TypeError("only file: URLs can be opened by path") }
-		return { input: require('node:url').fileURLToPath(source), byteSource: null }
-	}
 	if (source instanceof ByteSource) {
-		if (source.closed) { throw new Error("the byte source is closed") }
+		if (source.closed) { throw closedError() }
 		return { input: source._native, byteSource: source }
 	}
 	if (source instanceof ArrayBuffer || source instanceof SharedArrayBuffer) {
@@ -115,4 +137,8 @@ const parseSource = (source) => {
 	throw new TypeError("source must be a path, a buffer or a byte source")
 }
 
-module.exports = { ByteSource, createByteSource, parseSource }
+module.exports = {
+	ByteSource,
+	createByteSource,
+	parseSource,
+}

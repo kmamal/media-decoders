@@ -1,102 +1,93 @@
-const { feedView, createPrivateVideoFeed, VideoFeedReader } = require('./feed')
-const { Emitter } = require('./events')
+const Os = require('node:os')
+const { FORMATS, feedView, createVideoFeed, readerClosedError, readSignal, checkFrameSize, checkPoolFrames, VideoFeedReader } = require('./feed')
+const { TrackReader } = require('./track-reader')
+const { codedError, checkOptions, checkInteger, checkOneOf } = require('./common')
 
-const FORMATS = [ 'rgba', 'yuv420p', 'gray' ]
 
+const readMaxThreads = (maxThreads) => {
+	if (maxThreads === undefined) { return Os.availableParallelism() }
+	checkInteger(maxThreads, "maxThreads must be a positive integer", (x) => x > 0)
+	return maxThreads
+}
 
-const validateOptions = (options) => {
-	const { format = 'rgba', threads = 0 } = options
-	if (!FORMATS.includes(format)) { throw new Error(`invalid format: ${format}`) }
-	if (!(Number.isInteger(threads) && threads >= 0)) { throw new TypeError("threads must be a non-negative integer") }
+const checkVideoOptions = (options) => {
+	const { format = 'rgba', width, height, frames = 4, maxThreads } = options
+	checkOneOf(format, FORMATS, `invalid format: ${format}`)
+	if (width !== undefined) { checkInteger(width, "width must be a positive integer", (x) => x > 0) }
+	if (height !== undefined) { checkInteger(height, "height must be a positive integer", (x) => x > 0) }
+	checkFrameSize(width ?? 1, height ?? 1)
+	checkPoolFrames(frames)
+	readMaxThreads(maxThreads)
 }
 
 
-class VideoReader extends Emitter {
+class VideoReader extends TrackReader {
 	constructor (file, track, options = {}) {
-		super([ 'close' ])
-		validateOptions(options)
+		checkOptions(options)
+		super(file, track)
+		checkVideoOptions(options)
 		const format = options.format ?? 'rgba'
 		const swap = track.rotation % 180 !== 0
 		const width = options.width ?? (swap ? track.height : track.width)
 		const height = options.height ?? (swap ? track.width : track.height)
-		const frames = Math.max(2, options.frames ?? 4)
-		const threads = options.threads ?? 0
-		if (file.closed) { throw new Error("the file is closed") }
+		const frames = options.frames ?? 4
+		const maxThreads = readMaxThreads(options.maxThreads)
+		if (file.closed) { throw codedError('ERR_FILE_CLOSED', "the file is closed") }
 
-		this._file = file
-		this._track = track
 		this.format = format
 		this.width = width
 		this.height = height
-		this._closed = false
-		this._feed = createPrivateVideoFeed()
-		this._reader = new VideoFeedReader(this._feed, { format, width, height, frames })
+		const feed = createVideoFeed()
 		try {
-			file._native.attach(track.index, feedView(this._feed), threads)
+			this._feedReader = new VideoFeedReader(feed, { format, width, height, frames })
+			try {
+				file._native.attach(track.index, feedView(feed), maxThreads)
+			}
+			catch (error) {
+				this._feedReader._close()
+				throw error
+			}
 		}
-		catch (error) {
-			this._reader.close()
-			throw error
+		finally {
+			feed.destroy()
 		}
 	}
 
-	get closed () { return this._closed || this._file.closed }
-
-	get ended () { return this.closed || this._reader.ended }
-
 	tryRead () {
-		if (this.closed || this._reader._native.seeking) { return null }
-		return this._reader.next()
+		if (this.closed) { throw readerClosedError() }
+		return this._feedReader.tryRead()
 	}
 
 	release (frame) {
-		this._reader.release(frame)
+		this._feedReader.release(frame)
 	}
 
-	wait () {
-		return this._reader._waitUntil(() => this._reader._native.ready() && !this._reader._native.seeking)
+	wait (options) {
+		const signal = readSignal(options)
+		if (this.closed) { return Promise.reject(readerClosedError()) }
+		return this._feedReader._waitUntil(() => this._feedReader._ready(), signal)
 	}
 
-	_throwIfFailed () {
-		this._file._poll()
-		const error = this._reader.error
-		if (!error) { return }
-		const errors = this._file._fatalErrors
-		throw errors.get(this._track.index) ?? errors.get(-1) ?? error
+	read (options) {
+		return this._read(readSignal(options))
 	}
 
-	async read () {
+	async _read (signal) {
 		for (;;) {
+			signal?.throwIfAborted()
 			const frame = this.tryRead()
 			if (frame) { return frame }
-			if (this.closed) { return null }
 			if (this.ended) {
 				this._throwIfFailed()
 				return null
 			}
-			await this.wait()
+			await this._feedReader._waitUntil(() => this._feedReader._ready(), signal)
 		}
-	}
-
-	close () {
-		if (this._closed) { return }
-		this._closed = true
-		this._track._reader = null
-		if (!this._file.closed) { this._file._native.disableTrack(this._track.index) }
-		this._check(true)
-		this._emitClose()
-	}
-
-	_emitClose () {
-		if (this._closeEmitted) { return }
-		this._closeEmitted = true
-		this._retire(() => new Error("the reader is closed"))
-		this._tryEmit('close', { type: 'close' })
-	}
-
-	_check (force = false) {
-		if (force) { this._reader.close() }
 	}
 }
 
-module.exports = { VideoReader, validateOptions }
+module.exports = {
+	VideoReader,
+	checkVideoOptions,
+	readMaxThreads,
+}

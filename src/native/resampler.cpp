@@ -28,11 +28,10 @@ Resampler::configure (const AVFrame *frame, int out_rate, int out_channels)
 	av_channel_layout_uninit(&out_layout);
 	av_channel_layout_uninit(&in_layout);
 	if (result >= 0) {
-		const ResampleOptions options;
-		av_opt_set_int(swr, "filter_size", options.filter_size, 0);
-		av_opt_set_int(swr, "phase_shift", options.phase_shift, 0);
-		av_opt_set_double(swr, "cutoff", options.cutoff, 0);
-		av_opt_set_int(swr, "linear_interp", options.linear_interp ? 1 : 0, 0);
+		av_opt_set_int(swr, "filter_size", 192, 0);
+		av_opt_set_int(swr, "phase_shift", 16, 0);
+		av_opt_set_double(swr, "cutoff", 0.9, 0);
+		av_opt_set_int(swr, "linear_interp", 1, 0);
 		av_opt_set_int(swr, "exact_rational", 1, 0);
 		result = swr_init(swr);
 	}

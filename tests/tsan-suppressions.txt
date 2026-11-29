@@ -1,0 +1,18 @@
+# FFmpeg's frame threading is not instrumented, so its reports are noise.
+# This also hides races in our code whose stacks pass through FFmpeg, so a report-free run says nothing about state that FFmpeg callbacks touch.
+called_from_lib:libavcodec.so
+called_from_lib:libavformat.so
+called_from_lib:libavutil.so
+called_from_lib:libswresample.so
+called_from_lib:libswscale.so
+race:libavcodec.so
+race:libavformat.so
+race:libavutil.so
+race:libswresample.so
+race:libswscale.so
+# V8 is not instrumented either.
+race:v8::internal::
+race:v8::base::
+race:heap::base::
+race:cppgc::
+deadlock:v8::

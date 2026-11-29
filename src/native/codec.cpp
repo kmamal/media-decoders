@@ -31,6 +31,14 @@ Codec::close ()
 	avcodec_free_context(&_ctx);
 }
 
+AVCodecContext *
+Codec::release ()
+{
+	AVCodecContext *ctx = _ctx;
+	_ctx = nullptr;
+	return ctx;
+}
+
 int
 Codec::send (const AVPacket *packet)
 {

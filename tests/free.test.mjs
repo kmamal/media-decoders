@@ -35,7 +35,7 @@ T.test("free variant", (t) => {
 	if (!Fs.existsSync(freeDir)) { return }
 
 	const output = runWithFree(`
-		const result = { decoders: M.decoders }
+		const result = { availableCodecs: M.availableCodecs }
 		const h264 = await M.open(${JSON.stringify(fixture('h264.mp4'))})
 		result.h264 = h264.tracks.map((x) => [ x.codec, x.decodable ])
 		h264.close()
@@ -49,10 +49,10 @@ T.test("free variant", (t) => {
 	`)
 	const result = JSON.parse(output)
 	for (const codec of [ 'h264', 'hevc', 'aac' ]) {
-		t.ok(!result.decoders.includes(codec), { codec })
+		t.ok(!result.availableCodecs.includes(codec), { codec })
 	}
 	for (const codec of [ 'vp8', 'vp9', 'av1', 'theora', 'opus', 'vorbis', 'flac', 'mp3' ]) {
-		t.ok(result.decoders.includes(codec), { codec })
+		t.ok(result.availableCodecs.includes(codec), { codec })
 	}
 	t.equal(result.h264, [ [ 'h264', false ] ])
 	t.equal(result.vp9, 20)

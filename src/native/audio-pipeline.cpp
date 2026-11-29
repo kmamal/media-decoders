@@ -14,9 +14,9 @@ AudioPipeline::preroll (const AVStream *stream)
 }
 
 void
-AudioPipeline::open (AVCodecContext *ctx, const AVStream *stream, double start_time)
+AudioPipeline::open (const AVStream *stream, double start_time)
 {
-	_trim.open(ctx, stream, start_time);
+	_trim.open(stream, start_time);
 	restart(0);
 }
 
@@ -33,9 +33,9 @@ AudioPipeline::_resetOutput ()
 void
 AudioPipeline::clear ()
 {
-	_trim.reset();
 	_resetOutput();
 	_first = true;
+	_decoded_end = -1;
 }
 
 void
@@ -44,8 +44,16 @@ AudioPipeline::restart (double time)
 	_resetOutput();
 	_next_time = time;
 	_from = time;
+	_snap = false;
 	_first = true;
-	_input_samples = 0;
+	_decoded_end = -1;
+}
+
+void
+AudioPipeline::resume ()
+{
+	_from = _next_time;
+	_snap = true;
 }
 
 bool
@@ -69,19 +77,16 @@ AudioPipeline::push (const AVFrame *frame, int out_rate, int out_channels)
 	}
 
 	const double in_rate = frame->sample_rate;
-	const TrimmedFrame part = _trim.trim(frame, _next_time, _from);
+	const TrimmedFrame part = _trim.trim(frame, _next_time, _from, _snap);
+	_decoded_end = part.time + part.count / in_rate;
 	if (part.count > 0) {
 		const int silence = AudioTrim::silenceBefore(part.time, _next_time, _first, frame->sample_rate);
-		if (silence > 0) {
-			swr_inject_silence(_resampler.swr, silence);
-			_input_samples += silence;
-		}
+		if (silence > 0) { swr_inject_silence(_resampler.swr, silence); }
 		_first = false;
 
 		std::vector<const uint8_t *> planes = AudioTrim::planes(frame, part.skip);
 		const int produced = _convert(planes.data(), part.count);
 		if (produced < 0) { _report(produced); }
-		_input_samples += part.count;
 		_next_time = std::max(_next_time, part.time + part.count / in_rate);
 	}
 	return true;

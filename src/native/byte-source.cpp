@@ -1,15 +1,13 @@
 #include "byte-source.h"
 #include "ffmpeg.h"
-#include <map>
-#include <set>
+#include "env-registry.h"
 #include <algorithm>
 #include <cstring>
 
 
 static constexpr int64_t REQUEST_SLACK = 256 * 1024;
 
-static std::mutex all_sources_mutex;
-static std::map<napi_env, std::set<ByteSource *>> all_sources;
+static EnvRegistry<ByteSource> all_sources;
 
 
 bool
@@ -33,7 +31,7 @@ ByteSourceState::_find (int64_t offset, const uint8_t **data, int64_t *length)
 void
 ByteSourceState::evict ()
 {
-	if (!random_access) { return; }
+	if (!windowed) { return; }
 	const int64_t low = position - behind_limit;
 	const int64_t high = std::max(position, stream_end) + ahead_limit;
 	for (auto it = chunks.begin(); it != chunks.end();) {
@@ -65,6 +63,7 @@ ByteSourceState::_checkSpace ()
 	}
 }
 
+// The demuxer calls this on the file's thread, which waits here for bytes that haven't been pushed yet.
 int
 ByteSourceState::read (uint8_t *buffer, int length)
 {
@@ -147,15 +146,7 @@ ByteSource::init (Napi::Env env)
 void
 ByteSource::closeAll (Napi::Env env)
 {
-	std::set<ByteSource *> sources;
-	{
-		std::unique_lock<std::mutex> lock(all_sources_mutex);
-		auto it = all_sources.find(env);
-		if (it == all_sources.end()) { return; }
-		sources = it->second;
-		all_sources.erase(it);
-	}
-	for (ByteSource *source : sources) { source->state->close(); }
+	for (ByteSource *source : all_sources.take(env)) { source->state->close(); }
 }
 
 ByteSource::ByteSource (const Napi::CallbackInfo &info)
@@ -167,27 +158,28 @@ ByteSource::ByteSource (const Napi::CallbackInfo &info)
 	Napi::Object options = info[0].As<Napi::Object>();
 	Napi::Function callback = info[1].As<Napi::Function>();
 
-	state->random_access = options.Get("randomAccess").ToBoolean();
 	Napi::Value size = options.Get("size");
 	state->size = size.IsNumber() ? size.As<Napi::Number>().Int64Value() : -1;
-	state->ahead_limit = options.Get("aheadLimit").As<Napi::Number>().Int64Value();
-	state->behind_limit = options.Get("behindLimit").As<Napi::Number>().Int64Value();
+	Napi::Value window = options.Get("window");
+	if (window.IsObject()) {
+		Napi::Object limits = window.As<Napi::Object>();
+		state->windowed = true;
+		state->ahead_limit = limits.Get("ahead").As<Napi::Number>().Int64Value();
+		state->behind_limit = limits.Get("behind").As<Napi::Number>().Int64Value();
+	}
 
 	Napi::ThreadSafeFunction tsfn = Napi::ThreadSafeFunction::New(env, callback, "media-decoders:byte-source", 0, 1);
 	tsfn.Unref(env);
 	state->notify = [tsfn] () mutable { tsfn.NonBlockingCall(); };
 	state->on_close = [tsfn] () mutable { tsfn.Release(); };
 
-	std::unique_lock<std::mutex> lock(all_sources_mutex);
-	all_sources[env].insert(this);
+	all_sources.add(env, this);
 }
 
 ByteSource::~ByteSource ()
 {
 	state->close();
-	std::unique_lock<std::mutex> lock(all_sources_mutex);
-	auto it = all_sources.find(_env);
-	if (it != all_sources.end()) { it->second.erase(this); }
+	all_sources.remove(_env, this);
 }
 
 Napi::Value
@@ -209,7 +201,7 @@ ByteSource::push (const Napi::CallbackInfo &info)
 	state->stream_end = std::max(state->stream_end, offset + static_cast<int64_t>(length));
 	state->cond.notify_all();
 
-	const bool want_more = !state->random_access
+	const bool want_more = !state->windowed
 		|| state->stream_end - state->position < state->ahead_limit;
 	if (!want_more) { state->full = true; }
 	return Napi::Boolean::New(info.Env(), want_more);
@@ -274,7 +266,6 @@ ByteSource::takeEvents (const Napi::CallbackInfo &info)
 		? Napi::Number::New(env, static_cast<double>(state->requested))
 		: env.Null());
 	result.Set("space", Napi::Boolean::New(env, state->space_pending));
-	result.Set("position", Napi::Number::New(env, static_cast<double>(state->position)));
 	state->request_pending = false;
 	state->space_pending = false;
 	return result;
@@ -317,12 +308,24 @@ ByteSource::close (const Napi::CallbackInfo &info)
 	return info.Env().Undefined();
 }
 
+Napi::Value
+copyBytes (const Napi::CallbackInfo &info)
+{
+	Napi::Uint8Array array = info[0].As<Napi::Uint8Array>();
+	const uint8_t *data = array.Data();
+	auto *bytes = new std::vector<uint8_t>(data, data + array.ByteLength());
+	return Napi::External<std::vector<uint8_t>>::New(info.Env(), bytes, [] (Napi::Env, std::vector<uint8_t> *bytes) { delete bytes; });
+}
+
 InputSource
 inputSourceFrom (Napi::Value value)
 {
 	InputSource input;
 	if (value.IsString()) {
 		input.path = value.As<Napi::String>().Utf8Value();
+	}
+	else if (value.IsExternal()) {
+		input.bytes = std::move(*value.As<Napi::External<std::vector<uint8_t>>>().Data());
 	}
 	else if (value.IsTypedArray()) {
 		Napi::Uint8Array array = value.As<Napi::Uint8Array>();

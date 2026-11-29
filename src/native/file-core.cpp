@@ -1,62 +1,111 @@
 #include "file-core.h"
 #include "time-epsilon.h"
-#include <cmath>
-#include <cctype>
-#include <cstring>
 #include <algorithm>
 
 
 static constexpr size_t MAX_QUEUED_ERRORS = 64;
-
-// Demuxers hide most damage behind a resync or a clean AVERROR_EOF and only log it,
-// so the av_log callback reports the errors logged for the file this thread belongs to.
-static thread_local FileCore *log_target = nullptr;
-
+static constexpr std::chrono::seconds STALL_REPORT_DELAY { 1 };
 
 static std::atomic<uint64_t> next_file_id { 1 };
+
+static std::mutex &teardowns_mutex = *new std::mutex;
+static std::condition_variable &teardowns_cond = *new std::condition_variable;
+static int teardowns_running = 0;
+
+std::shared_ptr<FileCore>
+FileCore::create (InputSource &&source, double max_queued_bytes, std::function<void ()> notify)
+{
+	std::shared_ptr<FileCore> core = std::make_shared<FileCore>(std::move(source), max_queued_bytes, std::move(notify));
+	core->_thread = std::thread([core] () mutable {
+		core->_run();
+		core->_teardown();
+		core.reset();
+		std::unique_lock<std::mutex> lock(teardowns_mutex);
+		if (--teardowns_running == 0) { teardowns_cond.notify_all(); }
+	});
+	return core;
+}
+
+void
+FileCore::waitForTeardowns ()
+{
+	std::unique_lock<std::mutex> lock(teardowns_mutex);
+	teardowns_cond.wait(lock, [] () { return teardowns_running == 0; });
+}
 
 FileCore::FileCore (InputSource &&source, double max_queued_bytes, std::function<void ()> notify)
 	: _id(next_file_id.fetch_add(1))
 	, _notify(std::move(notify))
 	, _source(std::move(source))
 	, _max_queued_bytes(max_queued_bytes)
+	, _logs(_input.format)
 	, _silent(*this)
-{
-	_thread = std::thread([this] () { _run(); });
-}
+{}
 
 FileCore::~FileCore ()
 {
 	close();
 }
 
+// Tracks outlive this, because _teardown waits for _released, which is set last.
 void
 FileCore::close ()
 {
 	std::vector<FeedLink *> writers;
+	std::vector<FeedRef> feeds;
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 		if (_closed) { return; }
 		_closed = true;
 		_closing = true;
-		_wake();
+		_wake_state->wake();
 		if (_opened) {
-			for (Track *track : _all) {
-				if (FeedLink *writer = track->attachedLink()) { writers.push_back(writer); }
+			for (TrackSlot &slot : _slots) {
+				if (FeedLink *writer = slot.track->attachedLink()) {
+					writers.push_back(writer);
+					feeds.push_back(writer->feed());
+				}
 			}
 		}
 	}
 	std::vector<bool> owned;
-	for (FeedLink *writer : writers) { owned.push_back(FeedHub::clearWriter(writer->id(), this)); }
+	for (const FeedRef &feed : feeds) { owned.push_back(feed->clearWriter(this)); }
 	if (_source.source) { _source.source->close(); }
-	if (_thread.joinable()) { _thread.join(); }
-
-	for (size_t i = 0; i < writers.size(); i++) {
-		if (writers[i]->detach(owned[i])) { FeedHub::wakeReader(writers[i]->id()); }
+	std::vector<bool> wake;
+	{
+		std::unique_lock<std::mutex> lock(_mutex);
+		for (size_t i = 0; i < writers.size(); i++) { wake.push_back(writers[i]->detach(owned[i])); }
 	}
-	_dead.clear();
-	_tracks.clear();
+	for (size_t i = 0; i < feeds.size(); i++) {
+		if (wake[i]) { feeds[i]->wakeReader(); }
+	}
 
+	{
+		std::unique_lock<std::mutex> lock(teardowns_mutex);
+		teardowns_running += 1;
+	}
+	_thread.detach();
+	{
+		std::unique_lock<std::mutex> lock(_mutex);
+		_released = true;
+	}
+	_stop_cond.notify_all();
+}
+
+void
+FileCore::_teardown ()
+{
+	std::vector<std::unique_ptr<StreamTrack>> tracks;
+	{
+		std::unique_lock<std::mutex> lock(_mutex);
+		_stop_cond.wait(lock, [this] () { return _released; });
+		tracks.swap(_tracks);
+		_slots.clear();
+		_audio.clear();
+		_video.clear();
+	}
+	// Without the mutex, because ~VideoTrack joins the video thread and its callbacks take the mutex.
+	tracks.clear();
 	av_packet_free(&_packet);
 	_input.close();
 	_source.source.reset();
@@ -71,66 +120,33 @@ FileCore::notify ()
 }
 
 void
-FileCore::reportError (const std::string &message, bool fatal, int track)
+FileCore::reportError (int code, const std::string &message, bool fatal, int track)
 {
 	if (!fatal && _errors.size() >= MAX_QUEUED_ERRORS) { return; }
-	_errors.push_back({ message, fatal, track });
+	_errors.push_back({ code, message, fatal, track });
 	notify();
-}
-
-void
-FileCore::retire (KeepAliveToken token)
-{
-	if (token) { _dead.push_back(std::move(token)); }
 }
 
 bool
 FileCore::videoEnabled () const
 {
-	for (const auto &track : _tracks) {
-		if (track->enabled() && track->type == AVMEDIA_TYPE_VIDEO) { return true; }
-	}
-	return false;
+	return std::any_of(_video.begin(), _video.end(), [] (VideoTrack *track) { return track->enabled(); });
 }
 
-void
-FileCore::captureLogs ()
-{
-	av_log_set_callback(_log);
-}
-
-void
-FileCore::_log (void *avcl, int level, const char *fmt, va_list args)
-{
-	FileCore *file = log_target;
-	if (file && avcl && avcl == file->_input.format && level <= AV_LOG_ERROR && file->_log_errors.size() < MAX_QUEUED_ERRORS) {
-		char buffer[1024];
-		va_list copy;
-		va_copy(copy, args);
-		vsnprintf(buffer, sizeof(buffer), fmt, copy);
-		va_end(copy);
-		std::string message(buffer);
-		while (!message.empty() && std::isspace(static_cast<unsigned char>(message.back()))) { message.pop_back(); }
-		file->_log_errors.push_back(message);
-	}
-	av_log_default_callback(avcl, level, fmt, args);
-}
-
-std::string
+TrackFailure
 FileCore::_readError (int error)
 {
-	if (_source.source && error == AVERROR(EIO)) {
+	if (_source.source && error != AVERROR_EXIT) {
 		std::unique_lock<std::mutex> lock(_source.source->mutex);
-		if (!_source.source->error.empty()) { return _source.source->error; }
+		if (!_source.source->error.empty()) { return { AVERROR(EIO), _source.source->error }; }
 	}
-	return averror(error);
+	return { error, averror(error) };
 }
 
 void
 FileCore::_collectLogErrors ()
 {
-	for (const std::string &message : _log_errors) { reportError(message, false, -1); }
-	_log_errors.clear();
+	for (const std::string &message : _logs.take()) { reportError(0, message, false, -1); }
 }
 
 int
@@ -140,13 +156,17 @@ FileCore::_interrupt (void *opaque)
 	return file->_closing ? 1 : 0;
 }
 
+// Fills _tracks, _slots, _audio, _video and _info without the lock, and they don't change until _teardown.
+// That is safe only because JS gets the File after the opened event, and seek and setLoop don't check _opened themselves.
 bool
 FileCore::_open ()
 {
 	const AVIOInterruptCB interrupt = { _interrupt, this };
 	const int error = _input.open(&_source, &interrupt);
 	if (error < 0) {
-		_open_error = _readError(error);
+		const TrackFailure failure = _readError(error);
+		_open_errno = failure.code;
+		_open_error = failure.message;
 		return false;
 	}
 
@@ -167,45 +187,40 @@ FileCore::_open ()
 		const int index = static_cast<int>(i);
 		TrackHost &host = *this;
 		switch (stream->codecpar->codec_type) {
-			case AVMEDIA_TYPE_VIDEO: _tracks.push_back(std::make_unique<VideoTrack>(host, index, stream, _input.format)); break;
-			case AVMEDIA_TYPE_AUDIO: _tracks.push_back(std::make_unique<AudioTrack>(host, index, stream)); break;
-			default: _tracks.push_back(std::make_unique<Track>(host, index, stream)); break;
+			case AVMEDIA_TYPE_VIDEO: {
+				auto track = std::make_unique<VideoTrack>(host, index, stream, _input.format);
+				_video.push_back(track.get());
+				_tracks.push_back(std::move(track));
+				break;
+			}
+			case AVMEDIA_TYPE_AUDIO: {
+				auto track = std::make_unique<AudioTrack>(host, index, stream);
+				_audio.push_back(track.get());
+				_tracks.push_back(std::move(track));
+				break;
+			}
+			default: _tracks.push_back(std::make_unique<StreamTrack>(host, index, stream)); break;
 		}
-		_all.push_back(_tracks.back().get());
+		_slots.push_back({ _tracks.back().get(), index, {} });
 	}
-	_all.push_back(&_silent);
-	_requested.tracks.resize(_all.size());
-	_info = _readInfo();
+	_slots.push_back({ &_silent, -1, {} });
+	_audio.push_back(&_silent);
+	_info = readFileInfo(_input.format, _tracks, _start_time, _duration);
 
 	return true;
 }
 
-Track &
-FileCore::_track (int index)
+TrackSlot &
+FileCore::_slot (int index)
 {
-	if (index < 0) { return _silent; }
-	return *_tracks[index];
-}
-
-VideoTrack *
-FileCore::_video (uint32_t index)
-{
-	if (index >= _tracks.size() || _tracks[index]->type != AVMEDIA_TYPE_VIDEO) { return nullptr; }
-	return static_cast<VideoTrack *>(_tracks[index].get());
-}
-
-TrackRequest &
-FileCore::_request (int index)
-{
-	if (index < 0) { return _requested.tracks.back(); }
-	return _requested.tracks[index];
+	return _slots[index < 0 ? _tracks.size() : static_cast<size_t>(index)];
 }
 
 void
 FileCore::_requestChanged ()
 {
 	_requested.changed = true;
-	_wake();
+	_wake_state->wake();
 }
 
 void
@@ -214,49 +229,37 @@ FileCore::_reconcile (std::unique_lock<std::mutex> &lock)
 	_requested.changed = false;
 	const int64_t serial = _request_serial;
 
-	for (size_t i = 0; i < _all.size(); i++) {
-		Track &track = *_all[i];
-		TrackRequest &request = _requested.tracks[i];
-		if (!track.enabled() || (request.reader && request.applied == request.generation)) { continue; }
-		const double time = track.type == AVMEDIA_TYPE_VIDEO && request.resume_time < 0 ? static_cast<VideoTrack &>(track).nextTime() : request.resume_time;
+	for (TrackSlot &slot : _slots) {
+		Track &track = *slot.track;
+		TrackRequest &request = slot.request;
+		if (!track.enabled() || (request.reader && request.applied == request.revision)) { continue; }
+		const double time = request.resume_time >= 0 ? request.resume_time : track.position();
 		request.resume_time = -1;
 		if (time >= 0 && (_resume_time < 0 || time < _resume_time)) { _resume_time = time; }
 		track.disable();
-		notify();
 	}
 
 	if (_requested.loop) {
 		_loop = *_requested.loop;
 		_requested.loop.reset();
 		if (_loop) {
-			for (auto &track : _tracks) {
-				if (track->state != TrackState::Ended) { continue; }
-				track->state = TrackState::Drained;
-				if (FeedLink *writer = track->attachedLink()) { writer->reopen(); }
-			}
+			for (auto &track : _tracks) { track->reopen(); }
 		}
 		_applyLoopChange();
 	}
 
-	for (size_t i = 0; i < _all.size() && !_closing; i++) {
-		Track &track = *_all[i];
-		TrackRequest &request = _requested.tracks[i];
+	const double time = _currentTime();
+	std::vector<Track *> started;
+	for (TrackSlot &slot : _slots) {
+		if (_closing) { break; }
+		Track &track = *slot.track;
+		TrackRequest &request = slot.request;
 		if (!request.reader || track.enabled()) { continue; }
-		request.applied = request.generation;
-		const double time = _currentTime();
-		if (track.type == AVMEDIA_TYPE_VIDEO) { static_cast<VideoTrack &>(track).setThreads(request.threads); }
-		if (!track.enable(_segment_start)) {
-			request.reader = false;
-		}
-		else if (!_requested.seek) {
-			const bool moved = time > _segment_start + TIME_EPSILON;
-			if (moved || (track.demuxes() && _demuxed)) {
-				if (moved) { _next_segment += 1; }
-				_applySeek({ time, moved ? _next_segment : _segment }, lock);
-			}
-		}
-		notify();
+		request.applied = request.revision;
+		if (!track.enable(_segment_start, request.threads, lock)) { request.reader = false; }
+		else { started.push_back(&track); }
 	}
+	if (!started.empty() && !_requested.seek && !_closing) { _startTracks(started, time, lock); }
 
 	if (_requested.seek && !_closing) {
 		const SeekRequest seek = *_requested.seek;
@@ -264,36 +267,67 @@ FileCore::_reconcile (std::unique_lock<std::mutex> &lock)
 		_applySeek(seek, lock);
 	}
 
+	// The serial read on entry, so requests made while the lock was released stay pending until the next pass.
 	_applied_serial = serial;
-	for (Track *track : _all) {
-		if (FeedLink *writer = track->attachedLink()) { writer->applied(serial); }
+	for (TrackSlot &slot : _slots) {
+		if (FeedLink *writer = slot.track->attachedLink()) { writer->applied(serial); }
 	}
+
+	if (_retired.empty()) { return; }
+	std::vector<AVCodecContext *> retired;
+	retired.swap(_retired);
+	lock.unlock();
+	for (AVCodecContext *ctx : retired) { avcodec_free_context(&ctx); }
+	lock.lock();
 }
 
 double
 FileCore::_currentTime ()
 {
 	double time = -1;
-	for (uint32_t i = 0; i < _tracks.size(); i++) {
-		VideoTrack *video = _video(i);
-		if (!video || !video->enabled()) { continue; }
-		const double next = video->nextTime();
-		if (time < 0 || next < time) { time = next; }
-	}
-	for (Track *track : _all) {
-		FeedWriter *writer = track->attachedFeed();
-		if (!writer || !writer->hasEntry()) { continue; }
-		const double consumed = writer->consumedTime(_segment_start);
-		if (time < 0 || consumed < time) { time = consumed; }
+	for (TrackSlot &slot : _slots) {
+		const double position = slot.track->position();
+		if (position >= 0 && (time < 0 || position < time)) { time = position; }
 	}
 	if (time < 0) { time = _resume_time; }
 	return time < 0 ? _segment_start : time;
 }
 
 void
+FileCore::_startTracks (const std::vector<Track *> &started, double time, std::unique_lock<std::mutex> &lock)
+{
+	const bool moved = time > _segment_start + TIME_EPSILON;
+	const bool demuxes = std::any_of(started.begin(), started.end(), [] (Track *track) { return track->demuxes(); });
+	if (!moved && !(demuxes && _demuxed)) { return; }
+
+	auto playing = [&started] (Track &track) { return track.enabled() && std::find(started.begin(), started.end(), &track) == started.end(); };
+	bool keep = std::none_of(_video.begin(), _video.end(), [&playing] (VideoTrack *track) { return playing(*track); });
+	std::vector<AudioPlayback *> kept;
+	for (AudioPlayback *audio : _audio) {
+		if (!keep) { break; }
+		if (!playing(audio->track())) { continue; }
+		if (!audio->canKeepPlaying()) { keep = false; }
+		else { kept.push_back(audio); }
+	}
+	if (!keep || kept.empty()) {
+		if (moved) { _next_segment += 1; }
+		_applySeek({ time, moved ? _next_segment : _segment }, lock);
+		return;
+	}
+
+	_resume_time = -1;
+	for (Track *track : started) {
+		if (FeedLink *writer = track->attachedLink()) { writer->reset(time, _segment, true, _duration); }
+	}
+	if (!demuxes) { return; }
+
+	_reposition(time, kept, false, lock);
+}
+
+void
 FileCore::_run ()
 {
-	log_target = this;
+	_logs.bind();
 	const bool ok = _open();
 
 	std::unique_lock<std::mutex> lock(_mutex);
@@ -315,114 +349,188 @@ FileCore::_run ()
 
 		if (_checkReader(lock)) { continue; }
 
-		bool progress = false;
-		bool need_packets = false;
-		int active = 0;
-		bool all_drained = true;
-		for (Track *track : _all) {
-			FeedLink *writer = track->attachedLink();
-			if (writer && !writer->finished() && track->failed()) {
-				if (writer->finishFailed(track->failure().code, track->failure().message)) { progress = true; }
-				continue;
-			}
-			if (!track->enabled() || track->ended()) { continue; }
-			active += 1;
-			if (track->complete()) { continue; }
-			all_drained = false;
-			if (!track->hasRoom()) { continue; }
-			switch (track->step(lock)) {
-				case StepResult::Progress: progress = true; break;
-				case StepResult::NeedPackets: need_packets = true; break;
-				case StepResult::Blocked: break;
-			}
-			if (_closing || _requested.changed) { break; }
-		}
-
-		if (progress || _closing || _requested.changed) {
+		const StepProgress step = _stepTracks(lock);
+		if (_closing || _requested.changed || (step.progress && !step.audio_starved)) {
 			armed = false;
 			continue;
 		}
 
-		if (active > 0 && all_drained) {
-			if (_loop && (_duration > 0 || _demuxed) && !_failed) {
-				_wrap(lock);
-			}
-			else {
-				for (auto &track : _tracks) {
-					if (track->enabled() && !track->ended()) { track->finish(); }
-				}
-				for (Track *track : _all) {
-					FeedLink *writer = track->attachedLink();
-					if (!writer || writer->finished()) { continue; }
-					if (track->failed()) { writer->finishFailed(track->failure().code, track->failure().message); }
-					else { writer->finish(); }
-				}
-			}
+		if (step.active > 0 && step.all_drained) {
+			_finishOrWrap(lock);
 			continue;
 		}
 
-		if (need_packets && !_demux_eof && !_queuesFull()) {
-			lock.unlock();
-			const int error = av_read_frame(_input.format, _packet);
-			lock.lock();
-			_collectLogErrors();
-			if (error >= 0) {
-				_demuxed = true;
-				Track &track = *_tracks[_packet->stream_index];
-				if (track.enabled() && !track.drained()) {
-					if (_packet->pts != AV_NOPTS_VALUE) {
-						_demuxed_time = std::max(_demuxed_time, toSeconds(_packet->pts, track.stream->time_base) - _start_time);
-					}
-					AVPacket *packet = av_packet_alloc();
-					av_packet_move_ref(packet, _packet);
-					track.queue(packet);
-				}
-				else {
-					av_packet_unref(_packet);
-				}
-			}
-			else {
-				_demux_eof = true;
-				if (error != AVERROR_EOF && error != AVERROR_EXIT && !_closing) {
-					_failed = true;
-					_failure = { error, _readError(error) };
-					reportError(_failure.message, true, -1);
-				}
-			}
+		const int full = step.need_packets && !_demux_eof ? _fullTrack() : -1;
+		if (step.need_packets && !_demux_eof && full < 0) {
+			_demuxOne(lock);
 			continue;
 		}
 
-		if (!armed) {
-			bool waiting = false;
-			for (Track *track : _all) {
-				FeedLink *writer = track->attachedLink();
-				if (!writer) { continue; }
-				writer->armWaiting();
-				waiting = true;
-			}
-			if (waiting) {
-				armed = true;
-				continue;
-			}
+		if (step.progress) {
+			armed = false;
+			continue;
+		}
+
+		// One more pass after arming, so a reader that moved before the flags were set isn't missed.
+		if (!armed && _armWriters()) {
+			armed = true;
+			continue;
 		}
 		armed = false;
-		lock.unlock();
-		{
-			std::unique_lock<std::mutex> wake_lock(_wake_mutex);
-			_wake_cond.wait(wake_lock, [this] () { return _woken; });
-			_woken = false;
-		}
-		lock.lock();
+
+		_sleep(full, lock);
 	}
 }
 
+// Keeps the audio decoded ahead before turning to the video, so a video track that decodes slower than real time doesn't hold up the sound: its packets wait for it, up to maxQueuedBytes.
+StepProgress
+FileCore::_stepTracks (std::unique_lock<std::mutex> &lock)
+{
+	StepProgress step;
+	_stepPass(false, step, lock);
+	if (!step.audio_starved || _demux_eof || _fullTrack() >= 0) { _stepPass(true, step, lock); }
+	return step;
+}
+
+void
+FileCore::_stepPass (bool video, StepProgress &step, std::unique_lock<std::mutex> &lock)
+{
+	if (video) {
+		for (VideoTrack *track : _video) {
+			if (_closing || _requested.changed) { break; }
+			_stepTrack(*track, true, step, lock);
+		}
+		return;
+	}
+	for (AudioPlayback *audio : _audio) {
+		if (_closing || _requested.changed) { break; }
+		_stepTrack(audio->track(), false, step, lock);
+	}
+}
+
+void
+FileCore::_stepTrack (Track &track, bool video, StepProgress &step, std::unique_lock<std::mutex> &lock)
+{
+	FeedLink *writer = track.attachedLink();
+	if (writer && !writer->finished() && track.failed()) {
+		if (writer->finishFailed(track.failure().code, track.failure().message)) { step.progress = true; }
+		return;
+	}
+	if (!track.enabled() || track.ended()) { return; }
+	step.active += 1;
+	if (track.complete()) { return; }
+	step.all_drained = false;
+	while (track.hasRoom()) {
+		const StepResult result = track.step(lock);
+		if (result == StepResult::NeedPackets) {
+			step.need_packets = true;
+			if (!video) { step.audio_starved = true; }
+		}
+		if (result != StepResult::Progress) { break; }
+		step.progress = true;
+		if (video) { break; }
+	}
+}
+
+void
+FileCore::_finishOrWrap (std::unique_lock<std::mutex> &lock)
+{
+	if (_loop && (_duration > 0 || _demuxed) && !_failed) {
+		_wrap(lock);
+		return;
+	}
+	for (auto &track : _tracks) {
+		if (track->enabled() && !track->ended()) { track->finish(); }
+	}
+	for (TrackSlot &slot : _slots) {
+		Track *track = slot.track;
+		FeedLink *writer = track->attachedLink();
+		if (!writer || writer->finished()) { continue; }
+		if (track->failed()) { writer->finishFailed(track->failure().code, track->failure().message); }
+		else { writer->finish(); }
+	}
+}
+
+void
+FileCore::_demuxOne (std::unique_lock<std::mutex> &lock)
+{
+	lock.unlock();
+	const int error = av_read_frame(_input.format, _packet);
+	lock.lock();
+	_collectLogErrors();
+	_stall_since.reset();
+	_stall_reported = false;
+	if (error < 0) {
+		_demux_eof = true;
+		if (error != AVERROR_EOF && error != AVERROR_EXIT && !_closing) {
+			_failed = true;
+			_failure = _readError(error);
+			reportError(_failure.code, _failure.message, true, -1);
+		}
+		return;
+	}
+	_demuxed = true;
+	StreamTrack &track = *_tracks[_packet->stream_index];
+	if (!track.enabled() || track.drained()) {
+		av_packet_unref(_packet);
+		return;
+	}
+	if (_packet->pts != AV_NOPTS_VALUE) {
+		_demuxed_time = std::max(_demuxed_time, toSeconds(_packet->pts, track.stream->time_base) - _start_time);
+	}
+	AVPacket *packet = av_packet_alloc();
+	av_packet_move_ref(packet, _packet);
+	track.queue(packet);
+}
+
 bool
-FileCore::_queuesFull ()
+FileCore::_armWriters ()
+{
+	bool waiting = false;
+	for (TrackSlot &slot : _slots) {
+		FeedLink *writer = slot.track->attachedLink();
+		if (!writer) { continue; }
+		writer->armWaiting();
+		waiting = true;
+	}
+	return waiting;
+}
+
+void
+FileCore::_sleep (int full, std::unique_lock<std::mutex> &lock)
+{
+	std::optional<std::chrono::steady_clock::time_point> deadline;
+	if (full < 0) { _stall_since.reset(); }
+	else if (!_stall_reported) {
+		const auto now = std::chrono::steady_clock::now();
+		if (!_stall_since) { _stall_since = now; }
+		if (now - *_stall_since >= STALL_REPORT_DELAY) {
+			_stall_reported = true;
+			_stalls.push_back(full);
+			notify();
+			return;
+		}
+		deadline = *_stall_since + STALL_REPORT_DELAY;
+	}
+
+	lock.unlock();
+	{
+		WakeState &state = *_wake_state;
+		std::unique_lock<std::mutex> wake_lock(state.mutex);
+		if (deadline) { state.cond.wait_until(wake_lock, *deadline, [&state] () { return state.woken; }); }
+		else { state.cond.wait(wake_lock, [&state] () { return state.woken; }); }
+		state.woken = false;
+	}
+	lock.lock();
+}
+
+int
+FileCore::_fullTrack ()
 {
 	for (const auto &track : _tracks) {
-		if (track->enabled() && !track->ended() && static_cast<double>(track->queuedBytes()) >= _max_queued_bytes) { return true; }
+		if (track->enabled() && !track->ended() && static_cast<double>(track->queuedBytes()) >= _max_queued_bytes) { return track->index; }
 	}
-	return false;
+	return -1;
 }
 
 // A seek decodes forward instead of flushing when the target is ahead and before the next keyframe, so stepping one frame at a time stays cheap.
@@ -448,39 +556,52 @@ FileCore::_applySeek (const SeekRequest &request, std::unique_lock<std::mutex> &
 	_resetFeeds(request.time, true);
 
 	if (!forward) {
-		_realSeek(request.time, lock);
-		notify();
+		_reposition(request.time, {}, false, lock);
 		return;
 	}
 
 	for (auto &track : _tracks) {
 		if (track->enabled()) { track->seekForward(request.time, _segment); }
 	}
-	notify();
 }
 
+// Every input seek goes through here, and after relocking it only resets the demux state, so its callers must return to _reconcile or to the top of _run's loop.
 void
-FileCore::_realSeek (double time, std::unique_lock<std::mutex> &lock)
+FileCore::_reposition (double time, const std::vector<AudioPlayback *> &kept, bool keep_ready, std::unique_lock<std::mutex> &lock)
 {
-	double preroll = 0;
 	for (auto &track : _tracks) {
-		track->restart(time, false);
-		if (track->enabled() && track->type == AVMEDIA_TYPE_AUDIO) { preroll = std::max(preroll, AudioPipeline::preroll(track->stream)); }
+		if (std::none_of(kept.begin(), kept.end(), [&track] (AudioPlayback *audio) { return &audio->track() == track.get(); })) { track->restart(time, keep_ready); }
 	}
+	double from = time;
+	for (AudioPlayback *audio : kept) {
+		const double end = audio->keepPlaying();
+		if (end >= 0) { from = std::min(from, end); }
+	}
+	const double target = std::max(0.0, from - _preroll());
 
 	lock.unlock();
-	_input.seek(std::max(0.0, time - preroll));
+	_input.seek(target);
 	lock.lock();
 
 	_demux_eof = _failed;
 	_demuxed = false;
 }
 
+double
+FileCore::_preroll () const
+{
+	double preroll = 0;
+	for (AudioPlayback *audio : _audio) {
+		if (audio->track().enabled()) { preroll = std::max(preroll, audio->preroll()); }
+	}
+	return preroll;
+}
+
 void
 FileCore::_resetFeeds (double time, bool drop)
 {
-	for (Track *track : _all) {
-		if (FeedLink *writer = track->attachedLink()) { writer->reset(time, _segment, drop, _duration); }
+	for (TrackSlot &slot : _slots) {
+		if (FeedLink *writer = slot.track->attachedLink()) { writer->reset(time, _segment, drop, _duration); }
 	}
 }
 
@@ -491,55 +612,33 @@ FileCore::_wrap (std::unique_lock<std::mutex> &lock)
 	_segment = ++_next_segment;
 	_segment_start = 0;
 	_resume_time = -1;
-	for (auto &track : _tracks) { track->restart(0, true); }
 	_resetFeeds(0, false);
-	notify();
-
-	lock.unlock();
-	_input.seek(0);
-	lock.lock();
-
-	_demux_eof = _failed;
-	_demuxed = false;
+	_reposition(0, {}, true, lock);
 }
 
-
-void
-FileCore::_wake ()
-{
-	std::unique_lock<std::mutex> lock(_wake_mutex);
-	_woken = true;
-	_wake_cond.notify_one();
-}
 
 void
 FileCore::_flushReaderNotify (std::unique_lock<std::mutex> &lock)
 {
-	std::vector<uint64_t> ids;
-	for (Track *track : _all) {
-		FeedLink *writer = track->link();
-		if (writer && writer->takeReaderNotify()) { ids.push_back(writer->id()); }
+	std::vector<FeedRef> feeds;
+	for (TrackSlot &slot : _slots) {
+		FeedLink *writer = slot.track->link();
+		if (writer && writer->takeReaderNotify()) { feeds.push_back(writer->feed()); }
 	}
-	if (ids.empty()) { return; }
+	if (feeds.empty()) { return; }
 	lock.unlock();
-	for (const uint64_t id : ids) { FeedHub::wakeReader(id); }
+	for (const FeedRef &feed : feeds) { feed->wakeReader(); }
 	lock.lock();
 }
 
+// The previous reader held the sound or frames that were decoded ahead for it, so a new reader is handled as a seek to the current position.
 bool
 FileCore::_checkReader (std::unique_lock<std::mutex> &lock)
 {
 	double time = -1;
-	for (Track *track : _all) {
-		FeedWriter *writer = track->attachedFeed();
-		if (!writer || !writer->takeReaderChange()) { continue; }
-		const double consumed = writer->consumedTime(_segment_start);
-		if (time < 0 || consumed < time) { time = consumed; }
-	}
-	for (uint32_t i = 0; i < _tracks.size(); i++) {
-		VideoTrack *video = _video(i);
+	for (TrackSlot &slot : _slots) {
 		double next = 0;
-		if (video && video->videoFeed()->attached() && video->takeReaderChange(&next) && (time < 0 || next < time)) { time = next; }
+		if (slot.track->takeReaderChange(&next) && (time < 0 || next < time)) { time = next; }
 	}
 	if (time < 0) { return false; }
 	_next_segment += 1;
@@ -551,32 +650,26 @@ FileCore::_checkReader (std::unique_lock<std::mutex> &lock)
 void
 FileCore::_applyLoopChange ()
 {
-	std::vector<Track *> attached;
-	for (Track *track : _all) {
-		if (track->attachedFeed()) { attached.push_back(track); }
-	}
-	if (attached.empty()) { return; }
 	if (_loop) {
-		for (Track *track : attached) { track->feed()->resumeLoop(); }
+		for (AudioPlayback *audio : _audio) { audio->resumeLoop(); }
 		return;
 	}
+	bool any = false;
 	bool all = true;
 	int64_t last = 0;
-	for (Track *track : attached) {
+	for (AudioPlayback *audio : _audio) {
 		int64_t segment = 0;
-		if (!track->feed()->cutAtLoop(&segment)) {
-			all = false;
-			continue;
-		}
-		last = std::max(last, segment);
-		if (track->enabled()) { track->cutAfter(segment); }
-	}
-	if (all) {
-		for (auto &track : _tracks) {
-			if (track->enabled() && track->type != AVMEDIA_TYPE_AUDIO) { track->cutAfter(last); }
+		switch (audio->cutAtLoop(&segment)) {
+			case LoopCut::None: break;
+			case LoopCut::Pending: any = true; all = false; break;
+			case LoopCut::Cut: any = true; last = std::max(last, segment); break;
 		}
 	}
-	notify();
+	if (any && all) {
+		for (VideoTrack *track : _video) {
+			if (track->enabled()) { track->cutAfter(last); }
+		}
+	}
 }
 
 
@@ -586,14 +679,17 @@ FileCore::takeEvents ()
 	FileEvents events;
 	std::unique_lock<std::mutex> lock(_mutex);
 	_notify_pending = false;
-	_dead.clear();
 	if (!_open_reported && (_opened || !_open_error.empty())) {
 		_open_reported = true;
 		events.opened = true;
-		if (!_opened) { events.open_error = _open_error; }
+		if (!_opened) {
+			events.open_errno = _open_errno;
+			events.open_error = _open_error;
+		}
 	}
 	events.errors.assign(_errors.begin(), _errors.end());
 	_errors.clear();
+	events.stalls.swap(_stalls);
 	return events;
 }
 
@@ -604,88 +700,42 @@ FileCore::info ()
 	return _info;
 }
 
-FileInfo
-FileCore::_readInfo ()
+AttachError
+FileCore::_reserve (int index, FeedState &feed, AVMediaType type)
 {
-	FileInfo result;
-	result.duration = _duration;
-	result.start_time = _start_time;
-	result.format = _input.format->iformat->name;
-
-	for (size_t i = 0; i < _tracks.size(); i++) {
-		const Track &track = *_tracks[i];
-		const AVStream *stream = track.stream;
-		const AVCodecParameters *params = stream->codecpar;
-
-		TrackInfo info;
-		info.type = track.type;
-		info.codec = avcodec_get_name(params->codec_id);
-		info.decodable = avcodec_find_decoder(params->codec_id) != nullptr;
-		info.start_time = stream->start_time != AV_NOPTS_VALUE
-			? toSeconds(stream->start_time, stream->time_base) - _start_time
-			: 0;
-		info.duration = stream->duration != AV_NOPTS_VALUE ? toSeconds(stream->duration, stream->time_base) : -1;
-
-		if (const VideoTrack *video = _video(static_cast<uint32_t>(i))) {
-			const int width = params->width;
-			const int height = params->height;
-			int display_width = width;
-			int display_height = height;
-			const AVRational sar = av_guess_sample_aspect_ratio(_input.format, const_cast<AVStream *>(stream), nullptr);
-			if (sar.num > 0 && sar.den > 0 && av_cmp_q(sar, av_make_q(1, 1)) != 0) {
-				if (av_cmp_q(sar, av_make_q(1, 1)) > 0) {
-					display_width = static_cast<int>(std::lround(width * av_q2d(sar)));
-				}
-				else {
-					display_height = static_cast<int>(std::lround(height / av_q2d(sar)));
-				}
-			}
-			if (video->orientation().swap) { std::swap(display_width, display_height); }
-			const AVRational rate = av_guess_frame_rate(_input.format, const_cast<AVStream *>(stream), nullptr);
-			info.width = width;
-			info.height = height;
-			info.display_width = display_width;
-			info.display_height = display_height;
-			info.rotation = video->orientation().rotation();
-			info.flip = video->orientation().mirrored();
-			info.frame_rate = rate.num > 0 ? av_q2d(rate) : -1;
-			info.matrix = matrixName(defaultColorspace(params->color_space, height));
-			info.full_range = params->color_range == AVCOL_RANGE_JPEG;
-			info.transfer = transferName(params->color_trc);
+	{
+		std::unique_lock<std::mutex> lock(_mutex);
+		if (!_opened || _closed) { return { "ERR_FILE_CLOSED", "the file is closed" }; }
+		if (index >= static_cast<int>(_tracks.size())) { return { "ERR_TRACK_TYPE", "invalid track" }; }
+		if (index >= 0 && (_slot(index).request.reader || _slot(index).track->attachedLink())) { return { "ERR_TRACK_BUSY", "track already has a reader" }; }
+		for (TrackSlot &slot : _slots) {
+			FeedLink *writer = slot.track->attachedLink();
+			if (writer && writer->id() == feed.control.id) { return { "ERR_ALREADY_ATTACHED", "the feed is already attached to this file" }; }
 		}
-		else if (track.type == AVMEDIA_TYPE_AUDIO) {
-			info.sample_rate = params->sample_rate;
-			info.channels = params->ch_layout.nb_channels;
-			if (av_q2d(stream->time_base) * params->sample_rate <= 1) { info.seek_preroll = AudioPipeline::preroll(stream); }
+		if (index < 0) {
+			if (type == AVMEDIA_TYPE_VIDEO) { return { "ERR_TRACK_TYPE", "a video feed needs a video track" }; }
+			if (_slot(index).request.reader) { return { "ERR_ALREADY_ATTACHED", "the file is already attached to a feed without a track" }; }
 		}
-
-		result.tracks.push_back(std::move(info));
+		else {
+			if (_tracks[index]->type != type) { return { "ERR_TRACK_TYPE", type == AVMEDIA_TYPE_VIDEO ? "not a video track" : "not an audio track" }; }
+			if (!_info.tracks[index].decodable) { return { "ERR_NO_DECODER", "no decoder for " + _info.tracks[index].codec }; }
+		}
 	}
-	return result;
-}
 
-std::string
-FileCore::_checkVideo (int index)
-{
-	if (index < 0 || index >= static_cast<int>(_tracks.size())) { return "invalid track"; }
-	if (_tracks[index]->type != AVMEDIA_TYPE_VIDEO) { return "not a video track"; }
-	if (_request(index).reader) { return "track already has a reader"; }
-	if (!_info.tracks[index].decodable) { return "no decoder for " + _info.tracks[index].codec; }
-	return std::string();
+	if (!feed.setWriter(this, [state = _wake_state] () { state->wake(); })) {
+		return { "ERR_ALREADY_ATTACHED", "the feed is already attached to another file" };
+	}
+	return AttachError();
 }
 
 void
-FileCore::_attachVideo (int index, const VideoFeedView &view, KeepAliveToken keep_alive, int threads)
+FileCore::_attached (TrackSlot &slot, FeedLink &writer, int threads)
 {
-	const TrackInfo &info = _info.tracks[index];
-	VideoFeedWriter &writer = *_video(static_cast<uint32_t>(index))->videoFeed();
-	writer.attach(view, std::move(keep_alive), _id, _segment, info.display_width, info.display_height);
 	writer.request(_request_serial, _seek_serial);
 	writer.applied(_applied_serial);
-	TrackRequest &request = _request(index);
-	request.reader = true;
-	request.generation += 1;
-	request.threads = threads;
+	slot.request.reader = true;
+	slot.request.revision += 1;
+	slot.request.threads = threads;
 	_requestChanged();
 }
 
@@ -693,36 +743,36 @@ void
 FileCore::disableTrack (uint32_t index)
 {
 	FeedLink *writer = nullptr;
+	FeedRef feed;
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 		if (_closed || index >= _tracks.size()) { return; }
 		writer = _tracks[index]->attachedLink();
+		if (writer) { feed = writer->feed(); }
 	}
-	_disable(static_cast<int>(index), writer);
+	_disable(static_cast<int>(index), writer, feed);
 }
 
 void
-FileCore::_disable (int index, FeedLink *writer)
+FileCore::_disable (int index, FeedLink *writer, const FeedRef &feed)
 {
-	const bool owned = writer && FeedHub::clearWriter(writer->id(), this);
+	const bool owned = writer && feed->clearWriter(this);
 
 	bool wake = false;
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 		if (_closed) { return; }
+		TrackSlot &slot = _slot(index);
 		double time = -1;
 		if (writer && writer->attached()) {
-			FeedWriter *audio = _track(index).feed();
-			if (audio && audio == writer && audio->hasEntry()) { time = audio->consumedTime(_segment_start); }
-			if (VideoTrack *video = index >= 0 ? _video(static_cast<uint32_t>(index)) : nullptr) { time = video->nextTime(); }
+			time = slot.track->position();
 			wake = writer->detach(owned);
 		}
-		TrackRequest &request = _request(index);
-		if (_track(index).enabled() && time >= 0) { request.resume_time = time; }
-		request.reader = false;
+		if (slot.track->enabled() && time >= 0) { slot.request.resume_time = time; }
+		slot.request.reader = false;
 		_requestChanged();
 	}
-	if (wake) { FeedHub::wakeReader(writer->id()); }
+	if (wake) { feed->wakeReader(); }
 }
 
 
@@ -758,90 +808,68 @@ FileCore::setLoop (bool loop)
 void
 FileCore::_publishRequest ()
 {
-	for (Track *track : _all) {
-		if (FeedLink *writer = track->attachedLink()) { writer->request(_request_serial, _seek_serial); }
+	for (TrackSlot &slot : _slots) {
+		if (FeedLink *writer = slot.track->attachedLink()) { writer->request(_request_serial, _seek_serial); }
 	}
 }
 
-std::string
-FileCore::attach (int index, const FeedView &view, KeepAliveToken keep_alive, int64_t *generation)
+AttachError
+FileCore::attachAudio (int index, AudioFeedStateRef feed, int64_t *generation)
 {
-	{
-		std::unique_lock<std::mutex> lock(_mutex);
-		if (!_opened || _closed) { return "the file is not open"; }
-		for (Track *track : _all) {
-			FeedLink *writer = track->attachedLink();
-			if (writer && writer->id() == view.header->id) { return "the feed is already attached to this file"; }
-		}
-		if (index >= static_cast<int>(_tracks.size())) { return "invalid track"; }
-		Track &track = _track(index);
-		const bool has_reader = _request(index).reader;
-		if (index < 0) {
-			if (has_reader) { return "the file is already attached to a feed without a track"; }
-		}
-		else {
-			if (track.type != AVMEDIA_TYPE_AUDIO) { return "not an audio track"; }
-			if (has_reader) { return "track already has a reader"; }
-			if (!_info.tracks[index].decodable) { return "no decoder for " + _info.tracks[index].codec; }
-		}
-	}
-
-	if (!FeedHub::setWriter(view.header->id, this, [this] () { _wake(); })) {
-		return "the feed is already attached to another file";
-	}
+	AttachError error = _reserve(index, *feed, AVMEDIA_TYPE_AUDIO);
+	if (error.code) { return error; }
 
 	std::unique_lock<std::mutex> lock(_mutex);
-	FeedWriter &writer = *_track(index).feed();
-	writer.attach(view, std::move(keep_alive), _id, index < 0, _segment_start, _segment, _duration);
-	writer.request(_request_serial, _seek_serial);
-	writer.applied(_applied_serial);
-	TrackRequest &request = _request(index);
-	request.reader = true;
-	request.generation += 1;
-	_requestChanged();
+	AudioFeedWriter &writer = index < 0 ? *_silent.writer() : *static_cast<AudioTrack &>(*_tracks[index]).writer();
+	writer.attach(std::move(feed), _id, index < 0, _segment_start, _segment, _duration);
+	_attached(_slot(index), writer, 0);
 	*generation = writer.generation();
-	return std::string();
+	return AttachError();
 }
 
-std::string
-FileCore::attachVideo (int index, const VideoFeedView &view, KeepAliveToken keep_alive, int threads, int64_t *generation)
+AttachError
+FileCore::attachVideo (int index, VideoFeedStateRef feed, int threads, int64_t *generation)
 {
-	{
-		std::unique_lock<std::mutex> lock(_mutex);
-		if (!_opened || _closed) { return "the file is not open"; }
-		for (Track *track : _all) {
-			FeedLink *writer = track->attachedLink();
-			if (writer && writer->id() == view.header->id) { return "the feed is already attached to this file"; }
-		}
-		if (index < 0) { return "a video feed needs a video track"; }
-		const std::string error = _checkVideo(index);
-		if (!error.empty()) { return error; }
-	}
-
-	if (!FeedHub::setWriter(view.header->id, this, [this] () { _wake(); })) {
-		return "the feed is already attached to another file";
-	}
+	AttachError error = _reserve(index, *feed, AVMEDIA_TYPE_VIDEO);
+	if (error.code) { return error; }
 
 	std::unique_lock<std::mutex> lock(_mutex);
-	_attachVideo(index, view, std::move(keep_alive), threads);
-	*generation = _video(static_cast<uint32_t>(index))->videoFeed()->generation();
-	return std::string();
+	const TrackInfo &info = _info.tracks[index];
+	VideoFeedWriter &writer = *static_cast<VideoTrack &>(*_tracks[index]).writer();
+	writer.attach(std::move(feed), _id, _segment, info.display_width, info.display_height);
+	_attached(_slot(index), writer, threads);
+	*generation = writer.generation();
+	return AttachError();
+}
+
+std::vector<int>
+FileCore::attachedTracks ()
+{
+	std::vector<int> result;
+	std::unique_lock<std::mutex> lock(_mutex);
+	if (!_opened || _closed) { return result; }
+	for (TrackSlot &slot : _slots) {
+		if (slot.track->attachedLink()) { result.push_back(slot.index); }
+	}
+	return result;
 }
 
 void
 FileCore::detach (uint64_t id)
 {
 	FeedLink *writer = nullptr;
+	FeedRef feed;
 	int index = -1;
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 		if (!_opened || _closed) { return; }
-		for (Track *track : _all) {
-			FeedLink *attached = track->attachedLink();
+		for (TrackSlot &slot : _slots) {
+			FeedLink *attached = slot.track->attachedLink();
 			if (!attached || attached->id() != id) { continue; }
 			writer = attached;
-			index = track->index;
+			feed = attached->feed();
+			index = slot.index;
 		}
 	}
-	if (writer) { _disable(index, writer); }
+	if (writer) { _disable(index, writer, feed); }
 }

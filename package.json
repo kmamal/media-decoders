@@ -35,6 +35,7 @@
   "gypfile": true,
   "scripts": {
     "test": "npx @kmamal/testing",
+    "test-native": "cd scripts && node test-native.mjs",
     "install": "cd scripts && node install.mjs",
     "download-release": "cd scripts && node download-release.mjs",
     "download-ffmpeg": "cd scripts && node download-ffmpeg.mjs",

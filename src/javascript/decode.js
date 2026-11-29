@@ -1,85 +1,51 @@
-const Os = require('node:os')
+const { bindings, codedError, checkOptions, checkSignal, checkNumber, checkInteger } = require('./common')
 const { parseSource } = require('./byte-source')
-const { open } = require('./media-file')
-const { validateOptions } = require('./video-reader')
+const { openParsed } = require('./media-file')
+const { checkVideoOptions } = require('./video-reader')
+const { checkSampleRate, readChannelOptions } = require('./feed')
 
 
-const checkTrack = (track) => {
-	if (track !== undefined && !(Number.isInteger(track) && track >= 0)) {
-		throw new TypeError("track must be a non-negative integer")
-	}
+const ownInput = (parsed) => {
+	if (parsed.input instanceof Uint8Array) { parsed.input = bindings.copyBytes(parsed.input) }
 }
 
-const DECODE_LIMIT = Os.availableParallelism()
+const checkRange = (start, end) => {
+	checkNumber(start, "start must be a non-negative number", (x) => Number.isFinite(x) && x >= 0)
+	if (end !== undefined) { checkNumber(end, "end must be a number greater than start", (x) => Number.isFinite(x) && x > start) }
+}
+
+const checkSelectTrack = (selectTrack) => {
+	if (selectTrack !== undefined && typeof selectTrack !== 'function') { throw new TypeError("selectTrack must be a function") }
+}
+
+// The file's thread decodes up to this many frames ahead (about 22 seconds at 48 kHz) while the JS thread copies them into the result.
+// If the JS thread stays blocked once that much is waiting, the decode stalls until it is free again.
 const DECODE_BUFFER_FRAMES = 1 << 20
 const DECODE_CHUNK_FRAMES = 65536
 
-let decodesRunning = 0
-const decodesWaiting = []
-
-const acquireDecode = (cancelled) => {
-	if (decodesRunning < DECODE_LIMIT) {
-		decodesRunning++
-		return Promise.resolve()
-	}
-	return new Promise((resolve, reject) => {
-		const entry = { resolve, reject }
-		decodesWaiting.push(entry)
-		cancelled.then((reason) => {
-			const index = decodesWaiting.indexOf(entry)
-			if (index === -1) { return }
-			decodesWaiting.splice(index, 1)
-			reject(reason)
-		})
-	})
-}
-
-const releaseDecode = () => {
-	const next = decodesWaiting.shift()
-	if (next) {
-		next.resolve()
-		return
-	}
-	decodesRunning--
-}
-
-const audioError = (message) => new Error(`unable to decode audio data: ${message}`)
-
-const audioTrack = (file, index) => {
-	if (index !== undefined) {
-		const track = file.tracks[index]
-		if (track?.type !== 'audio') { throw audioError(`track ${index} is not an audio track`) }
-		if (!track.decodable) { throw audioError(`no decoder for ${track.codec}`) }
-		return track
-	}
-	const tracks = file.tracks.filter((track) => track.type === 'audio')
-	if (tracks.length === 0) { throw audioError("no audio track") }
-	const track = tracks.find((x) => x.decodable)
-	if (!track) { throw audioError(`no decoder for ${tracks[0].codec}`) }
-	return track
-}
-
-class AudioOutput {
+class DecodedAudioBuilder {
 	constructor (channels, interleaved, capacity) {
 		this._channels = channels
 		this._interleaved = interleaved
 		this._width = interleaved ? channels : 1
 		this._buffers = Array.from({ length: interleaved ? 1 : channels }, () => new ArrayBuffer(capacity * this._width * 4))
-		this._capacity = capacity
+		this.capacity = capacity
 		this.frames = 0
 	}
 
+	reserve (count) {
+		if (this.frames + count <= this.capacity) { return }
+		this.capacity = Math.max(this.frames + count, this.capacity * 2)
+		this._buffers = this._buffers.map((buffer) => buffer.transfer(this.capacity * this._width * 4))
+	}
+
 	views (count) {
-		if (this.frames === this._capacity) {
-			this._capacity = Math.max(this.frames + count, this._capacity * 2)
-			this._buffers = this._buffers.map((buffer) => buffer.transfer(this._capacity * this._width * 4))
-		}
-		const length = Math.min(count, this._capacity - this.frames)
+		const length = Math.min(count, this.capacity - this.frames)
 		return this._buffers.map((buffer) => new Float32Array(buffer, this.frames * this._width * 4, length * this._width))
 	}
 
 	result () {
-		const buffers = this._buffers.map((buffer) => this.frames === this._capacity ? buffer : buffer.transfer(this.frames * this._width * 4))
+		const buffers = this._buffers.map((buffer) => this.frames === this.capacity ? buffer : buffer.transfer(this.frames * this._width * 4))
 		const arrays = buffers.map((buffer) => new Float32Array(buffer))
 		return this._interleaved
 			? { data: arrays[0], channels: this._channels }
@@ -87,22 +53,24 @@ class AudioOutput {
 	}
 }
 
-const readTrack = async (file, options, interleaved) => {
-	const { track: index, sampleRate, maxLength, start, end } = options
-	const track = audioTrack(file, index)
+const readAudio = async (file, options, interleaved) => {
+	const { selectTrack, sampleRate, maxFrames, start, end } = options
+	const track = pickTrack(file, 'audio', selectTrack)
 	const rate = sampleRate ?? track.sampleRate
 	const first = Math.round(start * rate)
 	const last = end === undefined ? Infinity : Math.max(first, Math.round(end * rate))
-	const tooLong = (frames) => maxLength !== undefined && Math.min(frames, end === undefined ? Infinity : end * rate) - start * rate > maxLength
+	const tooLong = (frames) => maxFrames !== undefined && Math.min(frames, end === undefined ? Infinity : end * rate) - start * rate > maxFrames
 
 	const duration = track.duration ?? (file.duration > 0 ? file.duration : 0)
-	if (tooLong(duration * rate)) { throw audioError("the decoded audio is too long") }
+	if (tooLong(duration * rate)) { throw codedError('ERR_TOO_LONG', "the decoded audio is too long") }
 
 	const expected = duration > 0 ? Math.max(0, Math.ceil(Math.min(duration * rate, last) - first)) : 0
-	const reader = track._createReader({ sampleRate: rate }, Math.min(DECODE_BUFFER_FRAMES, Math.max(DECODE_CHUNK_FRAMES, expected)))
+	const reader = track._createReader({ sampleRate: rate, channels: options.channels, maxChannels: options.maxChannels }, Math.min(DECODE_BUFFER_FRAMES, Math.max(DECODE_CHUNK_FRAMES, expected)))
 	const { channels } = reader
-	const output = new AudioOutput(channels, interleaved, expected || DECODE_CHUNK_FRAMES)
+	const output = new DecodedAudioBuilder(channels, interleaved, expected || DECODE_CHUNK_FRAMES)
 	let segment = 0
+	// _seekPreroll is null in containers whose timestamps are coarser than one sample, such as Matroska and WebM (whole milliseconds).
+	// A seek there can't land on an exact sample, so all of the audio before start is decoded instead.
 	if (track._seekPreroll !== null) {
 		const time = Math.floor(start - track._seekPreroll)
 		if (time > 0 && time < duration) { segment = file.seek(time) }
@@ -111,8 +79,8 @@ const readTrack = async (file, options, interleaved) => {
 	const read = (into) => {
 		if (!into) {
 			return interleaved
-				? reader.readInterleaved(DECODE_CHUNK_FRAMES / rate)
-				: reader.readChannels(DECODE_CHUNK_FRAMES / rate)
+				? reader.readInterleaved(DECODE_CHUNK_FRAMES)
+				: reader.readChannels(DECODE_CHUNK_FRAMES)
 		}
 		return interleaved
 			? reader.readInterleavedInto(into[0])
@@ -121,13 +89,13 @@ const readTrack = async (file, options, interleaved) => {
 
 	let position = null
 	while (position === null || position < last) {
-		const direct = position !== null && position >= first
+		const direct = position !== null && position >= first && output.frames < output.capacity
 		let block
 		try {
 			block = await read(direct ? output.views(Math.min(DECODE_CHUNK_FRAMES, last - position)) : null)
 		}
 		catch (error) {
-			if (position === null) { throw audioError(error.message) }
+			if (position === null) { throw error }
 			break
 		}
 		if (!block) {
@@ -144,6 +112,7 @@ const readTrack = async (file, options, interleaved) => {
 			const from = Math.max(0, first - position)
 			const to = Math.min(block.frames, last - position)
 			if (to > from) {
+				output.reserve(to - from)
 				const views = output.views(to - from)
 				if (interleaved) { views[0].set(block.data.subarray(from * channels, to * channels)) }
 				else { views.forEach((view, i) => { view.set(block.channels[i].subarray(from, to)) }) }
@@ -151,35 +120,29 @@ const readTrack = async (file, options, interleaved) => {
 			}
 		}
 		position += block.frames
-		if (tooLong(position)) { throw audioError("the decoded audio is too long") }
+		if (tooLong(position)) { throw codedError('ERR_TOO_LONG', "the decoded audio is too long") }
 	}
-	if (position === null) { throw audioError("no audio data") }
+	if (position === null) { throw codedError('ERR_NO_DATA', "no audio data") }
 	return { sampleRate: rate, ...output.result() }
 }
 
 const runDecodeAudio = (source, options, interleaved) => {
-	const { track, sampleRate, maxLength, start = 0, end, signal } = options
-	checkTrack(track)
-	if (sampleRate !== undefined && sampleRate !== null && !(Number.isInteger(sampleRate) && sampleRate >= 3000 && sampleRate <= 768000)) {
-		throw new TypeError("sampleRate must be an integer between 3000 and 768000")
-	}
-	if (maxLength !== undefined && !(Number.isSafeInteger(maxLength) && maxLength > 0)) {
-		throw new TypeError("maxLength must be a positive integer")
-	}
-	if (!(Number.isFinite(start) && start >= 0)) {
-		throw new TypeError("start must be a non-negative number")
-	}
-	if (end !== undefined && !(Number.isFinite(end) && end > start)) {
-		throw new TypeError("end must be a number greater than start")
-	}
-	if (signal !== undefined && !(signal instanceof AbortSignal)) {
-		throw new TypeError("signal must be an AbortSignal")
-	}
-	const { byteSource } = parseSource(source)
+	checkOptions(options)
+	const { selectTrack, sampleRate, channels, maxChannels, maxFrames, start = 0, end, signal } = options
+	checkSelectTrack(selectTrack)
+	if (sampleRate !== undefined) { checkSampleRate(sampleRate) }
+	readChannelOptions(channels, maxChannels)
+	if (maxFrames !== undefined) { checkInteger(maxFrames, "maxFrames must be a positive integer", (x) => x > 0 && Number.isSafeInteger(x)) }
+	checkRange(start, end)
+	checkSignal(signal)
+	const parsed = parseSource(source)
+	const { byteSource } = parsed
 	if (signal?.aborted) {
-		byteSource?.close()
+		byteSource?._close()
 		return Promise.reject(signal.reason)
 	}
+
+	const opening = openParsed(parsed)
 
 	let file = null
 	let aborted = false
@@ -187,29 +150,22 @@ const runDecodeAudio = (source, options, interleaved) => {
 	const cancelled = new Promise((resolve) => {
 		onAbort = () => {
 			aborted = true
-			byteSource?.close()
-			file?.close()
+			byteSource?._close()
+			file?._close()
 			resolve(signal.reason)
 		}
 		signal?.addEventListener('abort', onAbort, { once: true })
 	})
 
 	const run = async () => {
-		if (!byteSource) { await acquireDecode(cancelled) }
 		try {
-			try {
-				file = await open(source)
-			}
-			catch (error) {
-				throw audioError(error.message)
-			}
-			if (aborted) { file.close() }
-			return await readTrack(file, { track, sampleRate: sampleRate ?? undefined, maxLength, start, end }, interleaved)
+			file = await opening
+			if (aborted) { file._close() }
+			return await readAudio(file, { selectTrack, sampleRate, channels, maxChannels, maxFrames, start, end }, interleaved)
 		}
 		finally {
-			file?.close()
-			byteSource?.close()
-			if (!byteSource) { releaseDecode() }
+			file?._close()
+			byteSource?._close()
 		}
 	}
 
@@ -224,27 +180,37 @@ const decodeAudio = (source, options = {}) => runDecodeAudio(source, options, fa
 const decodeAudioInterleaved = (source, options = {}) => runDecodeAudio(source, options, true)
 
 
-const videoTrack = (file, index) => {
-	if (index !== undefined) {
-		const track = file.tracks[index]
-		if (track?.type !== 'video') { throw new Error(`track ${index} is not a video track`) }
-		return track
+const pickTrack = (file, type, selectTrack) => {
+	if (selectTrack === undefined) {
+		const best = file.tracks[file._bestTracks[type]]
+		if (best) { return best }
+		const tracks = file.tracks.filter((track) => track.type === type)
+		if (tracks.length === 0) { throw codedError('ERR_NO_TRACK', `no ${type} track`) }
+		throw codedError('ERR_NO_DECODER', `no decoder for ${tracks[0].codec}`)
 	}
-	const tracks = file.tracks.filter((track) => track.type === 'video')
-	if (tracks.length === 0) { throw new Error("no video track") }
-	const track = tracks.find((x) => x.decodable)
-	if (!track) { throw new Error(`no decoder for ${tracks[0].codec}`) }
+	const tracks = file.tracks.filter((track) => track.type === type)
+	if (tracks.length === 0) { throw codedError('ERR_NO_TRACK', `no ${type} track`) }
+	const track = selectTrack(tracks)
+	if (track === undefined || track === null) { throw codedError('ERR_NO_TRACK', `no ${type} track was chosen`) }
+	if (!tracks.includes(track)) { throw new TypeError(`selectTrack must return one of the given ${type} tracks`) }
+	if (!track.decodable) { throw codedError('ERR_NO_DECODER', `no decoder for ${track.codec}`) }
 	return track
 }
 
-const iterateFrames = async function * (source, track, start, end, options) {
-	const file = await open(source)
+const readVideo = async function * (parsed, selectTrack, start, end, options, signal) {
+	const file = await openParsed(parsed, { signal })
+	const onAbort = () => { file._close() }
+	signal?.addEventListener('abort', onAbort, { once: true })
 	try {
-		const reader = videoTrack(file, track).createReader(options)
+		signal?.throwIfAborted()
+		const reader = pickTrack(file, 'video', selectTrack).createReader(options)
 		const segment = start > 0 ? file.seek(start) : 0
 		for (;;) {
 			const frame = await reader.read()
-			if (!frame) { return }
+			if (!frame) {
+				signal?.throwIfAborted()
+				return
+			}
 			if (frame.segment < segment) {
 				reader.release(frame)
 				continue
@@ -254,34 +220,41 @@ const iterateFrames = async function * (source, track, start, end, options) {
 			reader.release(frame)
 		}
 	}
+	catch (error) {
+		signal?.throwIfAborted()
+		throw error
+	}
 	finally {
-		file.close()
+		signal?.removeEventListener('abort', onAbort)
+		file._close()
 	}
 }
 
 const decodeVideo = (source, options = {}) => {
-	const { track, start = 0, end, ...readerOptions } = options
-	checkTrack(track)
-	if (!(Number.isFinite(start) && start >= 0)) { throw new TypeError("start must be a non-negative number") }
-	if (end !== undefined && !(Number.isFinite(end) && end > start)) {
-		throw new TypeError("end must be a number greater than start")
-	}
-	validateOptions(readerOptions)
-	parseSource(source)
-	return iterateFrames(source, track, start, end, readerOptions)
+	checkOptions(options)
+	const { selectTrack, start = 0, end, signal, ...readerOptions } = options
+	checkSelectTrack(selectTrack)
+	checkSignal(signal)
+	checkRange(start, end)
+	checkVideoOptions(readerOptions)
+	const parsed = parseSource(source)
+	ownInput(parsed)
+	return readVideo(parsed, selectTrack, start, end, readerOptions, signal)
 }
 
-const decodeFrame = (source, time = 0, options = {}) => {
-	if (!(Number.isFinite(time) && time >= 0)) { throw new TypeError("time must be a non-negative number") }
-	const { track, ...readerOptions } = options
-	checkTrack(track)
-	validateOptions(readerOptions)
-	parseSource(source)
-	return firstFrame(source, track, time, readerOptions)
+const decodeFrame = (source, time, options = {}) => {
+	checkNumber(time, "time must be a non-negative number", (x) => Number.isFinite(x) && x >= 0)
+	checkOptions(options)
+	const { selectTrack, signal, frames, ...rest } = options
+	const readerOptions = { ...rest, frames: 2 }
+	checkSelectTrack(selectTrack)
+	checkSignal(signal)
+	checkVideoOptions(readerOptions)
+	return firstFrame(parseSource(source), selectTrack, time, readerOptions, signal)
 }
 
-const firstFrame = async (source, track, time, readerOptions) => {
-	const iterator = iterateFrames(source, track, time, undefined, { ...readerOptions, frames: 2 })
+const firstFrame = async (parsed, selectTrack, time, readerOptions, signal) => {
+	const iterator = readVideo(parsed, selectTrack, time, undefined, readerOptions, signal)
 	try {
 		const { value } = await iterator.next()
 		return value ?? null
@@ -291,4 +264,9 @@ const firstFrame = async (source, track, time, readerOptions) => {
 	}
 }
 
-module.exports = { decodeAudio, decodeAudioInterleaved, decodeVideo, decodeFrame }
+module.exports = {
+	decodeAudio,
+	decodeAudioInterleaved,
+	decodeVideo,
+	decodeFrame,
+}

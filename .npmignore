@@ -1,5 +1,6 @@
 /.github/
 /tests/
+/docs/
 /ffmpeg/
 /build/
 /dist/
@@ -7,4 +8,5 @@
 /scripts/clean.mjs
 /scripts/generate-fixtures.mjs
 /scripts/release.mjs
+/scripts/test-native.mjs
 /scripts/upload-release.mjs

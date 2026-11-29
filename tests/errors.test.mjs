@@ -1,19 +1,7 @@
 import T from '@kmamal/testing'
 import Fs from 'node:fs'
 import M from '../src/javascript/index.js'
-import { fixture, sleep } from './helpers/common.mjs'
-
-const corrupt = (name, at) => {
-	const bytes = new Uint8Array(Fs.readFileSync(fixture(name)))
-	const offset = Math.floor(bytes.length * at)
-	for (let i = 0; i < 24; i++) { bytes[offset + i] ^= 0xff }
-	return bytes
-}
-
-const truncate = (name, at) => {
-	const bytes = Fs.readFileSync(fixture(name))
-	return bytes.subarray(0, Math.floor(bytes.length * at))
-}
+import { fixture, corrupt, truncate, settle } from './helpers/common.mjs'
 
 const openWithErrors = async (bytes) => {
 	const file = await M.open(bytes)
@@ -37,21 +25,22 @@ const readAudio = async (file) => {
 	const reader = file.tracks.find((x) => x.type === 'audio').createReader({ sampleRate: 48000 })
 	let frames = 0
 	let block
-	while ((block = await reader.readChannels())) { frames += block.frames }
+	while ((block = await reader.readChannels(48000))) { frames += block.frames }
 	return frames
 }
-
-const settle = () => new Promise((resolve) => { setImmediate(resolve) })
 
 for (const name of [ 'vp8.webm', 'vp9.webm' ]) {
 	for (const at of [ 0.6, 0.8 ]) {
 		T.test(`corrupt ${name} at ${at * 100}% reports a non-fatal error`, async (t) => {
 			t.timeout(10e3)
 			const { file, errors } = await openWithErrors(corrupt(name, at))
+			const types = new Set()
+			file.on('decodeError', ({ type }) => { types.add(type) })
 			const timestamps = await readVideo(file)
 			await settle()
 			t.ok(timestamps.length > 0)
 			t.ok(errors.length > 0)
+			t.equal([ ...types ], [ 'decodeError' ])
 			t.ok(errors.every((error) => error instanceof Error && error.fatal === false))
 			file.close()
 		})
@@ -75,12 +64,14 @@ T.test("a track without data fails", async (t) => {
 	await t.throwsWithAsync(() => readVideo(file), (error) => {
 		t.ok(error instanceof Error)
 		t.equal(error.fatal, true)
+		t.equal(error.code, 'ERR_DECODE')
+		t.ok(Number.isInteger(error.errno) && error.errno < 0, error.errno)
 		t.equal(error, errors.at(-1))
 		t.equal(error.track, file.tracks.find((x) => x.type === 'video'))
 	})
 	t.equal(errors.length, 1)
 	file.close()
-	await t.throwsWithAsync(() => M.decodeFrame(corrupt('h264.mp4', 0.8)), (error) => { t.equal(error.fatal, true) })
+	await t.throwsWithAsync(() => M.decodeFrame(corrupt('h264.mp4', 0.8), 0), (error) => { t.equal(error.fatal, true) })
 })
 
 for (const name of [ 'vp8.webm', 'vp9.webm' ]) {
@@ -106,27 +97,6 @@ for (const name of [ 'sine.wav', 'sine.flac', 'sine.webm' ]) {
 		file.close()
 	})
 }
-
-T.test("decodeAudio decodes past errors", async (t) => {
-	t.timeout(10e3)
-	const { channels, sampleRate } = await M.decodeAudio(truncate('sine.flac', 0.5))
-	t.ok(channels[0].length > sampleRate * 0.1)
-})
-
-T.test("decodeAudio keeps the audio before a failing source", async (t) => {
-	t.timeout(10e3)
-	const bytes = Fs.readFileSync(fixture('stereo-f32.wav'))
-	const full = await M.decodeAudio(bytes)
-	const source = M.createByteSource({ size: bytes.length })
-	source.push(0, bytes.subarray(0, bytes.length >> 1))
-	const promise = M.decodeAudio(source)
-	await sleep(50)
-	source.fail("network down")
-	const { channels } = await promise
-	t.ok(channels[0].length > full.sampleRate * 0.2)
-	t.ok(channels[0].length < full.channels[0].length)
-	t.equal(channels[0], full.channels[0].subarray(0, channels[0].length))
-})
 
 T.test("errors during open reach decodeError listeners", async (t) => {
 	t.timeout(10e3)
@@ -155,6 +125,7 @@ T.test("a failing source is a fatal error after the frames before it", async (t)
 	}, (error) => {
 		t.equal(error.message, "network down")
 		t.equal(error.fatal, true)
+		t.equal(error.errno, -5)
 		t.equal(error.track, null)
 	})
 	t.ok(frames > 0)
@@ -175,7 +146,7 @@ T.test("an audio reader rejects with the file's error after a failing source", a
 	let frames = 0
 	await t.throwsWithAsync(async () => {
 		let result
-		while ((result = await audio.readChannels(0.1))) { frames += result.frames }
+		while ((result = await audio.readChannels(4800))) { frames += result.frames }
 	}, (error) => {
 		t.equal(error.message, "network down")
 		t.equal(error, errors.at(-1))
