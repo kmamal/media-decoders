@@ -190,6 +190,7 @@ FileCore::_open ()
 			case AVMEDIA_TYPE_VIDEO: {
 				auto track = std::make_unique<VideoTrack>(host, index, stream, _input.format);
 				_video.push_back(track.get());
+				if ((stream->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0) { _has_video = true; }
 				_tracks.push_back(std::move(track));
 				break;
 			}
@@ -636,11 +637,20 @@ bool
 FileCore::_checkReader (std::unique_lock<std::mutex> &lock)
 {
 	double time = -1;
+	bool video_only = true;
+	std::vector<Track *> changed;
 	for (TrackSlot &slot : _slots) {
 		double next = 0;
-		if (slot.track->takeReaderChange(&next) && (time < 0 || next < time)) { time = next; }
+		if (!slot.track->takeReaderChange(&next)) { continue; }
+		changed.push_back(slot.track);
+		if (std::find(_video.begin(), _video.end(), slot.track) == _video.end()) { video_only = false; }
+		if (time < 0 || next < time) { time = next; }
 	}
 	if (time < 0) { return false; }
+	if (video_only) {
+		_startTracks(changed, time, lock);
+		return true;
+	}
 	_next_segment += 1;
 	_applySeek({ time, _next_segment }, lock);
 	return true;
@@ -814,12 +824,13 @@ FileCore::_publishRequest ()
 }
 
 AttachError
-FileCore::attachAudio (int index, AudioFeedStateRef feed, int64_t *generation)
+FileCore::attachAudio (int index, AudioFeedStateRef feed, bool pad, int64_t *generation)
 {
 	AttachError error = _reserve(index, *feed, AVMEDIA_TYPE_AUDIO);
 	if (error.code) { return error; }
 
 	std::unique_lock<std::mutex> lock(_mutex);
+	if (index >= 0) { static_cast<AudioTrack &>(*_tracks[index]).setPadded(pad && _has_video); }
 	AudioFeedWriter &writer = index < 0 ? *_silent.writer() : *static_cast<AudioTrack &>(*_tracks[index]).writer();
 	writer.attach(std::move(feed), _id, index < 0, _segment_start, _segment, _duration);
 	_attached(_slot(index), writer, 0);

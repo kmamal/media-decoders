@@ -590,17 +590,8 @@ T.test("feed writes silence for files without audio", async (t) => {
 T.test("feed pads short audio to the video duration", async (t) => {
 	t.timeout(10e3)
 	const { file, feed } = await attachAudio('short-audio.webm')
-	const video = file.tracks.find((track) => track.type === 'video').createReader({ format: 'gray' })
-	const frames = (async () => {
-		for (;;) {
-			const frame = await video.read()
-			if (!frame) { return }
-			video.release(frame)
-		}
-	})()
 	const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 	const samples = await readFeed(reader)
-	await frames
 	t.ok(near(samples.length / 48000, file.duration, 0.01))
 	t.ok(peak(samples, 0, 40000) > 0.1)
 	t.equal(peak(samples, 49000), 0)
@@ -609,13 +600,13 @@ T.test("feed pads short audio to the video duration", async (t) => {
 })
 
 for (const before of [ 24000, 48000 ]) {
-	T.test(`feed pads drained audio when video is enabled after ${before} frames`, async (t) => {
+	T.test(`feed keeps padding when video is enabled after ${before} frames`, async (t) => {
 		t.timeout(10e3)
 		const { file, feed } = await attachAudio('short-audio.webm')
 		const reader = M.createAudioFeedReader(feed, { sampleRate: 48000 })
 		const head = await readFeed(reader, { limit: before })
 		await sleep(50)
-		t.equal(reader.ended, before === 48000)
+		t.equal(reader.ended, false)
 		const video = file.tracks.find((track) => track.type === 'video').createReader({ format: 'gray' })
 		video.release(await video.read())
 		const frames = (async () => {

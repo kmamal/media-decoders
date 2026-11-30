@@ -58,6 +58,6 @@
     }
   },
   "dependencies": {
-    "modern-tar": "0.8.6"
+    "modern-tar": "0.8.7"
   }
 }

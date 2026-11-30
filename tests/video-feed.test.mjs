@@ -254,6 +254,45 @@ T.test("a video feed sampler can take over a feed from a reader", async (t) => {
 	file.close()
 })
 
+T.test("a video feed sampler that takes over from another one shows the same frame while the sound keeps playing", async (t) => {
+	t.timeout(10e3)
+	const file = await M.open(fixture('vp9.webm'))
+	const audioFeed = M.createAudioFeed()
+	const videoFeed = M.createVideoFeed()
+	const audio = M.createAudioFeedReader(audioFeed, { sampleRate: 48000 })
+	const first = M.createVideoFeedSampler(videoFeed, GRAY)
+	file.attachSilentFeed(audioFeed)
+	file.tracks.find((x) => x.type === 'video').attachFeed(videoFeed)
+	const channels = [ new Float32Array(4800) ]
+	for (let read = 0; read < 24000;) {
+		await audio.wait(4800)
+		read += audio.readInto(channels)
+	}
+	const position = M.getAudioPosition(audioFeed)
+	await first.wait(position)
+	const shown = frameNumber(first.at(position).frame)
+	t.equal(shown, Math.floor(position.time * 10))
+	first.close()
+
+	const second = M.createVideoFeedSampler(videoFeed, { format: 'yuv420p', width: 32, height: 16 })
+	await second.wait(position)
+	const { frame } = second.at(position)
+	t.equal({ number: frameNumber(frame), segment: frame.segment }, { number: shown, segment: position.segment })
+	t.equal(M.getAudioPosition(audioFeed).segment, position.segment)
+
+	for (let read = 0; read < 9600;) {
+		await audio.wait(4800)
+		read += audio.readInto(channels)
+	}
+	const later = M.getAudioPosition(audioFeed)
+	await second.wait(later)
+	t.equal(later.segment, position.segment)
+	t.equal(frameNumber(second.at(later).frame), Math.floor(later.time * 10))
+	audio.close()
+	second.close()
+	file.close()
+})
+
 T.test("video feed frames wait for a release", async (t) => {
 	t.timeout(10e3)
 	const { file, reader } = await attachVideo('vp9.webm', { ...GRAY, frames: 2 })

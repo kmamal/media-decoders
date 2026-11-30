@@ -31,7 +31,6 @@ struct TrackFailure {
 class TrackHost {
 public:
 	virtual void reportError (int code, const std::string &message, bool fatal, int track) = 0;
-	virtual bool videoEnabled () const = 0;
 	virtual bool demuxEnded () const = 0;
 	virtual bool fileFailed () const = 0;
 	virtual const TrackFailure &fileFailure () const = 0;
@@ -39,6 +38,7 @@ public:
 	virtual double segmentStart () const = 0;
 	virtual double startTime () const = 0;
 	virtual double duration () const = 0;
+	virtual bool videoEnabled () const = 0;
 	virtual bool requestsPending () const = 0;
 	virtual bool closing () const = 0;
 	virtual void retire (AVCodecContext *ctx) = 0;

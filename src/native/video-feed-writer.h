@@ -24,6 +24,7 @@ public:
 	void takeBack (const OutFrame &frame);
 	bool relabel (const OutFrame &frame, int64_t segment);
 	bool behindReader (int64_t segment, double end);
+	bool readerPosition (int64_t segment, double *time);
 	void noteEnd (int64_t segment, double end);
 	void cutAfter (int64_t segment);
 

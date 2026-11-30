@@ -212,7 +212,7 @@ File::attach (const Napi::CallbackInfo &info)
 	int64_t generation = -1;
 	const int max_threads = info[2].IsNumber() ? static_cast<int>(std::min(info[2].As<Napi::Number>().DoubleValue(), 1024.0)) : 1;
 	const AttachError error = feed->kind == FeedKind::Audio
-		? _core->attachAudio(index, feedAs<AudioFeedState>(feed), &generation)
+		? _core->attachAudio(index, feedAs<AudioFeedState>(feed), info[2].IsBoolean() && info[2].As<Napi::Boolean>().Value(), &generation)
 		: _core->attachVideo(index, feedAs<VideoFeedState>(feed), max_threads, &generation);
 	if (error.code) {
 		Napi::Error exception = Napi::Error::New(env, error.message);

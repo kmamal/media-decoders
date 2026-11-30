@@ -191,6 +191,22 @@ VideoFeedWriter::behindReader (int64_t segment, double end)
 	return segment == position_segment && end <= position_time + TIME_EPSILON;
 }
 
+bool
+VideoFeedWriter::readerPosition (int64_t segment, double *time)
+{
+	if (!_attached) { return false; }
+	VideoFeedState *header = _feed.get();
+	bool has = false;
+	seqRead(header->control.reader_seq, [&] () {
+		has = header->has_position.load(std::memory_order_relaxed) != 0
+			&& header->mode.load(std::memory_order_relaxed) == static_cast<int32_t>(ReadMode::At)
+			&& header->position_file.load(std::memory_order_relaxed) == _file
+			&& header->position_segment.load(std::memory_order_relaxed) == segment;
+		*time = header->position_time.load(std::memory_order_relaxed);
+	});
+	return has;
+}
+
 void
 VideoFeedWriter::noteEnd (int64_t segment, double end)
 {

@@ -93,7 +93,7 @@ public:
 	int64_t seek (double time);
 	int64_t lastSegment ();
 	void setLoop (bool loop);
-	AttachError attachAudio (int index, AudioFeedStateRef feed, int64_t *generation);
+	AttachError attachAudio (int index, AudioFeedStateRef feed, bool pad, int64_t *generation);
 	AttachError attachVideo (int index, VideoFeedStateRef feed, int threads, int64_t *generation);
 	void detach (uint64_t id);
 	std::vector<int> attachedTracks ();
@@ -102,7 +102,6 @@ public:
 private:
 	void notify ();
 	void reportError (int code, const std::string &message, bool fatal, int track) override;
-	bool videoEnabled () const override;
 	bool demuxEnded () const override { return _demux_eof; }
 	bool fileFailed () const override { return _failed; }
 	const TrackFailure &fileFailure () const override { return _failure; }
@@ -110,6 +109,7 @@ private:
 	double segmentStart () const override { return _segment_start; }
 	double startTime () const override { return _start_time; }
 	double duration () const override { return _duration; }
+	bool videoEnabled () const override;
 	bool requestsPending () const override { return _requested.changed; }
 	bool closing () const override { return _closing; }
 	void retire (AVCodecContext *ctx) override { if (ctx) { _retired.push_back(ctx); } }
@@ -181,6 +181,7 @@ private:
 	std::vector<TrackSlot> _slots;
 	std::vector<AudioPlayback *> _audio;
 	std::vector<VideoTrack *> _video;
+	bool _has_video = false;
 	std::vector<AVCodecContext *> _retired;
 	double _start_time = 0;
 	double _duration = 0;

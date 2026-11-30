@@ -168,7 +168,9 @@ bool
 VideoTrack::takeReaderChange (double *time)
 {
 	if (!_writer.readerChanged()) { return false; }
-	const double next = _nextTime();
+	double next = _nextTime();
+	double sampled = 0;
+	if (_writer.readerPosition(_host.currentSegment(), &sampled)) { next = std::max(_host.segmentStart(), sampled); }
 	const bool changed = _writer.takeReaderChange();
 	_ready.clear();
 	if (!changed || !enabled()) { return false; }

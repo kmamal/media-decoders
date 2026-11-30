@@ -84,7 +84,7 @@ double
 AudioTrack::keepPlaying ()
 {
 	if (drained()) {
-		if (!_host.videoEnabled()) { return -1; }
+		if (!_padded && !_host.videoEnabled()) { return -1; }
 		if (_state == TrackState::Ended) {
 			_state = TrackState::Drained;
 			_writer.reopen();
@@ -200,7 +200,7 @@ AudioTrack::_commit (const Decode &work)
 			break;
 		case Received::Drained:
 			_setDrained();
-			if (_state != TrackState::Failed && _host.videoEnabled()) { _writer.silenceUntil(_host.duration()); }
+			if (_state != TrackState::Failed && (_padded || _host.videoEnabled())) { _writer.silenceUntil(_host.duration()); }
 			break;
 		case Received::Frame:
 			break;

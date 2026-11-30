@@ -10,7 +10,7 @@ VideoFeedReaderCore::start (const FrameLayout &layout, const std::vector<uint8_t
 	VideoFeedState *header = _header;
 	_begin(std::move(wake), _block, [&] () {
 		header->mode.store(static_cast<int32_t>(mode), std::memory_order_relaxed);
-		header->has_position.store(0, std::memory_order_relaxed);
+		if (mode != ReadMode::At) { header->has_position.store(0, std::memory_order_relaxed); }
 	});
 }
 

@@ -39,7 +39,7 @@ class VideoTrack extends Track {
 class AudioTrack extends Track {
 	attachFeed (feed) {
 		this._claim()
-		return this._file._attachFeed(feed, this)
+		return this._file._attachFeed(feed, this, true)
 	}
 
 	createReader (options) {
@@ -157,10 +157,10 @@ class MediaFile extends Emitter {
 		return this._attachFeed(feed, null)
 	}
 
-	_attachFeed (feed, track, maxThreads) {
+	_attachFeed (feed, track, option) {
 		checkOwnFeed(feed)
 		if (this.closed) { throw codedError('ERR_FILE_CLOSED', "the file is closed") }
-		const generation = this._native.attach(track ? track.index : -1, feedView(feed), maxThreads)
+		const generation = this._native.attach(track ? track.index : -1, feedView(feed), option)
 		feed._file = this
 		feed._track = track
 		this._feeds.add(feed)

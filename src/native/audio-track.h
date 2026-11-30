@@ -13,6 +13,7 @@ public:
 	~AudioTrack () override;
 
 	AudioFeedWriter *writer () { return &_writer; }
+	void setPadded (bool padded) { _padded = padded; }
 	FeedLink *link () override { return &_writer; }
 	void disable () override;
 	void clear (bool keep_ready) override;
@@ -60,6 +61,7 @@ private:
 	AudioPipeline _pipeline;
 	std::vector<const float *> _sources;
 	double _audio_end = -1;
+	bool _padded = false;
 };
 
 #endif // _MEDIA_DECODERS_AUDIO_TRACK_H_
