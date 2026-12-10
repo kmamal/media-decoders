@@ -1,5 +1,5 @@
 {
-  "version": "0.1.3",
+  "version": "0.1.4",
   "name": "@kmamal/media-decoders",
   "description": "Audio and video decoding for Node.js through FFmpeg",
   "keywords": [
