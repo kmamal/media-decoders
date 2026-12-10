@@ -213,20 +213,23 @@ class FeedReader extends Emitter {
 class AudioFeedReader extends FeedReader {
 	constructor (feed, options = {}) {
 		checkOptions(options)
-		const { sampleRate, channels, maxChannels, buffer = 1 } = options
+		const { sampleRate, channels, maxChannels, buffer = 1, primary = false } = options
 		checkSampleRate(sampleRate)
 		const { fixed, count } = readChannelOptions(channels, channels === undefined && maxChannels === undefined ? 8 : maxChannels)
 		checkNumber(buffer, "buffer must be a positive number", (x) => Number.isFinite(x) && x > 0)
+		if (typeof primary !== 'boolean') { throw new TypeError("primary must be a boolean") }
 		if (Math.max(limits.minAudioFrames, Math.ceil(buffer * sampleRate)) * count > limits.maxAudioSamples) {
 			throw new RangeError("buffer is too large")
 		}
 		super()
 		const ref = new WeakRef(this)
-		this._native = new bindings.AudioFeedReader(feedView(feed), sampleRate, count, fixed, buffer, () => { ref.deref()?._check() })
+		this._native = new bindings.AudioFeedReader(feedView(feed), sampleRate, count, fixed, buffer, () => { ref.deref()?._check() }, primary)
 		this.sampleRate = sampleRate
 	}
 
 	get channels () { return this._native.channels }
+
+	get primary () { return !this.closed && this._native.primary }
 
 	readInto (channels, options) {
 		checkChannelArrays(channels)

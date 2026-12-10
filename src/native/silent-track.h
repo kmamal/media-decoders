@@ -12,19 +12,20 @@ public:
 	FeedLink *link () override { return &_writer; }
 	bool enable (double, int, std::unique_lock<std::mutex> &) override;
 	void disable () override { _enabled = false; }
-	bool complete () override { return _writer.silenceRemaining() == 0; }
+	bool complete () override;
 	bool hasRoom () override;
 	StepResult step (std::unique_lock<std::mutex> &lock) override;
 	bool failed () const override { return _host.fileFailed(); }
 	bool ended () const override { return _writer.finished() || failed(); }
 
 	double position () override { return _writer.position(_host.segmentStart()); }
-	bool takeReaderChange (double *time) override { return _writer.takeReaderChange(_host.segmentStart(), time); }
+	bool takeReaderChange (double *time) override;
 
 	Track &track () override { return *this; }
 	bool canKeepPlaying () override { return _writer.consumedSegment() == _host.currentSegment(); }
 	void resumeLoop () override { _writer.resumeLoop(); }
 	LoopCut cutAtLoop (int64_t *segment) override { return _writer.cutAtLoop(segment); }
+	double stallDelay () const override { return _writer.stallDelay(); }
 
 private:
 	AudioFeedWriter _writer;

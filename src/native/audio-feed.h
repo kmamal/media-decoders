@@ -24,9 +24,8 @@ struct AudioFeedLogEntry {
 	std::atomic<uint64_t> file;
 };
 
-struct AudioFeedState : FeedState {
-	static constexpr FeedKind KIND = FeedKind::Audio;
-
+// One per reader slot: the ring indices and the log are written under the control's writer_seq, and consumed under the slot's own sequence counter.
+struct AudioFeedRing {
 	std::atomic<int64_t> write_index;
 	std::atomic<int64_t> start_index;
 	std::atomic<int64_t> end_index;
@@ -34,7 +33,15 @@ struct AudioFeedState : FeedState {
 	AudioFeedLogEntry log[AUDIO_FEED_LOG_SIZE];
 
 	std::atomic<double> consumed;
+	std::atomic<double> starved;
 	std::atomic<int32_t> reading;
+};
+
+struct AudioFeedState : FeedState {
+	static constexpr FeedKind KIND = FeedKind::Audio;
+	static constexpr int MAX_READERS = FEED_MAX_READERS;
+
+	AudioFeedRing rings[FEED_MAX_READERS];
 };
 
 static_assert(std::atomic<float>::is_always_lock_free, "atomic floats must be lock free");
@@ -78,6 +85,6 @@ struct AudioFeedEntry {
 	int64_t slot = -1;
 };
 
-bool findAudioFeedEntry (AudioFeedState *header, double position, AudioFeedEntry *entry, int64_t *next_index);
+bool findAudioFeedEntry (const AudioFeedRing &ring, double position, AudioFeedEntry *entry, int64_t *next_index);
 
 #endif // _MEDIA_DECODERS_AUDIO_FEED_H_

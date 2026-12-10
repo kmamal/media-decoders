@@ -239,22 +239,54 @@ T.test("video feed at() keeps the decoded frames that a short seek reuses", asyn
 	file.close()
 })
 
-T.test("a video feed sampler can take over a feed from a reader", async (t) => {
+T.test("a video feed reader and a sampler read one feed together", async (t) => {
 	t.timeout(10e3)
 	const { file, feed, reader } = await attachVideo('vp9.webm')
-	t.equal(frameNumber(await reader.read()), 0)
-	t.throwsWith(() => M.createVideoFeedSampler(feed, GRAY), (error) => { t.equal(error.code, 'ERR_FEED_BUSY') })
-	reader.close()
-	const sampler = M.createVideoFeedSampler(feed, GRAY)
-	await sampler.wait({ time: 0.5 })
-	t.ok(sampler.at({ time: 0.5 }).frame)
+	const first = await reader.read()
+	t.equal(frameNumber(first), 0)
+	reader.release(first)
+	const sampler = M.createVideoFeedSampler(feed, { format: 'yuv420p', width: 32, height: 16 })
+	const numbers = []
+	for (;;) {
+		const frame = await reader.read()
+		if (!frame) { break }
+		numbers.push(frameNumber(frame))
+		if (frame.segment > first.segment) {
+			const position = { segment: frame.segment, time: frame.timestamp }
+			await sampler.wait(position)
+			t.equal(frameNumber(sampler.at(position).frame), frameNumber(frame))
+		}
+		reader.release(frame)
+	}
+	t.equal(numbers, Array.from({ length: 19 }, (_, index) => index + 1))
+	t.ok(reader.ended)
 	sampler.close()
 	t.throwsWith(() => sampler.at({ time: 0.5 }), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
 	await t.throwsWithAsync(() => sampler.wait({ time: 0.5 }), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
+	reader.close()
 	file.close()
 })
 
-T.test("a video feed sampler that takes over from another one shows the same frame while the sound keeps playing", async (t) => {
+T.test("a video feed allows up to 8 samplers at a time", async (t) => {
+	t.timeout(10e3)
+	const file = await M.open(fixture('vp9.webm'))
+	const feed = M.createVideoFeed()
+	const samplers = Array.from({ length: 8 }, () => M.createVideoFeedSampler(feed, GRAY))
+	t.throwsWith(() => M.createVideoFeedSampler(feed, GRAY), (error) => { t.equal(error.code, 'ERR_FEED_BUSY') })
+	t.throwsWith(() => M.createVideoFeedReader(feed, GRAY), (error) => { t.equal(error.code, 'ERR_FEED_BUSY') })
+	file.tracks.find((x) => x.type === 'video').attachFeed(feed)
+	for (let number = 0; number < 20; number += 3) {
+		const time = number / 10
+		await Promise.all(samplers.map((sampler) => sampler.wait({ time })))
+		for (const sampler of samplers) { t.equal(frameNumber(sampler.at({ time }).frame), number) }
+	}
+	samplers.pop().close()
+	samplers.push(M.createVideoFeedSampler(feed, { format: 'yuv420p', width: 32, height: 16 }))
+	for (const sampler of samplers) { sampler.close() }
+	file.close()
+})
+
+T.test("a video feed sampler that joins another one shows the same frame while the sound keeps playing", async (t) => {
 	t.timeout(10e3)
 	const file = await M.open(fixture('vp9.webm'))
 	const audioFeed = M.createAudioFeed()
@@ -272,7 +304,6 @@ T.test("a video feed sampler that takes over from another one shows the same fra
 	await first.wait(position)
 	const shown = frameNumber(first.at(position).frame)
 	t.equal(shown, Math.floor(position.time * 10))
-	first.close()
 
 	const second = M.createVideoFeedSampler(videoFeed, { format: 'yuv420p', width: 32, height: 16 })
 	await second.wait(position)
@@ -285,10 +316,12 @@ T.test("a video feed sampler that takes over from another one shows the same fra
 		read += audio.readInto(channels)
 	}
 	const later = M.getAudioPosition(audioFeed)
-	await second.wait(later)
+	await Promise.all([ first.wait(later), second.wait(later) ])
 	t.equal(later.segment, position.segment)
+	t.equal(frameNumber(first.at(later).frame), Math.floor(later.time * 10))
 	t.equal(frameNumber(second.at(later).frame), Math.floor(later.time * 10))
 	audio.close()
+	first.close()
 	second.close()
 	file.close()
 })
@@ -342,7 +375,6 @@ T.test("a reopened video feed reader continues where the old one stopped", async
 	t.timeout(10e3)
 	const { file, feed, reader } = await attachVideo('vp9.webm')
 	const before = await readNext(reader, 8)
-	t.throwsWith(() => M.createVideoFeedReader(feed, GRAY), (error) => { t.equal(error.code, 'ERR_FEED_BUSY') })
 	reader.close()
 	t.throwsWith(() => reader.tryRead(), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })
 	await t.throwsWithAsync(() => reader.read(), (error) => { t.equal(error.code, 'ERR_READER_CLOSED') })

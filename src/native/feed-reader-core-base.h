@@ -17,18 +17,35 @@ public:
 
 	bool claim (std::shared_ptr<State> feed)
 	{
-		int32_t expected = 0;
-		if (!feed->control.reader_open.compare_exchange_strong(expected, 1)) { return false; }
-		_feed = std::move(feed);
-		_header = _feed.get();
-		return true;
+		for (int slot = 0; slot < State::MAX_READERS; slot++) {
+			int32_t expected = 0;
+			if (!feed->control.readers[slot].open.compare_exchange_strong(expected, 1)) { continue; }
+			_feed = std::move(feed);
+			_header = _feed.get();
+			_slot = slot;
+			return true;
+		}
+		return false;
 	}
 
 	bool open () const { return _open; }
 
 	void setWaiting (bool waiting)
 	{
-		if (_open) { _header->control.reader_waiting.store(waiting ? 1 : 0); }
+		if (!_open) { return; }
+		if (_reader().waiting.exchange(waiting ? 1 : 0) == 0 && waiting) { _wakeWriter(); }
+	}
+
+	bool primary () const
+	{
+		if (!_open) { return false; }
+		const FeedControl &control = _header->control;
+		bool primary = false;
+		seqRead(control.writer_seq, [&] () {
+			primary = control.primary.load(std::memory_order_relaxed) == _slot
+				&& control.primary_epoch.load(std::memory_order_relaxed) == _epoch;
+		});
+		return primary;
 	}
 
 	bool seeking () const { return _open && _header->control.seeking(); }
@@ -42,14 +59,17 @@ public:
 protected:
 	~FeedReaderCoreBase () = default;
 
+	FeedReaderControl &_reader () const { return _header->control.readers[_slot]; }
+
 	template <typename F>
-	void _begin (std::function<void ()> wake, FeedDataRef block, F &&fields)
+	void _begin (std::function<void ()> wake, FeedDataRef block, bool preferred, F &&fields)
 	{
 		_open = true;
-		FeedControl &control = _header->control;
-		_epoch = _header->setReader(this, std::move(wake), std::move(block));
-		seqWrite(control.reader_seq, [&] () {
-			control.epoch.store(_epoch, std::memory_order_relaxed);
+		FeedReaderControl &reader = _reader();
+		_epoch = _header->setReader(_slot, this, std::move(wake), std::move(block));
+		seqWrite(reader.seq, [&] () {
+			reader.epoch.store(_epoch, std::memory_order_relaxed);
+			reader.preferred.store(preferred ? 1 : 0, std::memory_order_relaxed);
 			fields();
 		});
 		_header->wakeWriter();
@@ -59,15 +79,16 @@ protected:
 	{
 		if (!_open) { return false; }
 		_open = false;
-		_header->clearReader(this);
+		_header->clearReader(_slot, this);
 		return true;
 	}
 
 	void _unclaim ()
 	{
-		FeedControl &control = _header->control;
-		control.reader_waiting.store(0);
-		control.reader_open.store(0);
+		FeedReaderControl &reader = _reader();
+		reader.waiting.store(0);
+		reader.open.store(0);
+		_header->wakeWriter();
 	}
 
 	void _wakeWriter ()
@@ -77,6 +98,7 @@ protected:
 
 	std::shared_ptr<State> _feed;
 	State *_header = nullptr;
+	int _slot = 0;
 	uint64_t _epoch = 0;
 	bool _open = false;
 };

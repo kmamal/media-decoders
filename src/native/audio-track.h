@@ -25,7 +25,7 @@ public:
 	void seekForward (double time, int64_t segment) override;
 
 	double position () override { return _writer.position(_host.segmentStart()); }
-	bool takeReaderChange (double *time) override { return _writer.takeReaderChange(_host.segmentStart(), time); }
+	bool takeReaderChange (double *time) override;
 
 	Track &track () override { return *this; }
 	bool canKeepPlaying () override;
@@ -33,6 +33,7 @@ public:
 	double preroll () const override { return AudioPipeline::preroll(stream); }
 	void resumeLoop () override { _writer.resumeLoop(); }
 	LoopCut cutAtLoop (int64_t *segment) override;
+	double stallDelay () const override { return _writer.stallDelay(); }
 
 private:
 	struct Decode {
@@ -52,13 +53,16 @@ private:
 	void _decode (Decode &work);
 	StepResult _commit (const Decode &work);
 	void _handleFrame ();
-	int64_t _writePending ();
+	int64_t _writePending (int slot);
+
+	static constexpr int SLOTS = AudioFeedWriter::SLOTS;
 
 	Codec _codec;
 	AVFrame *_stash = nullptr;
 	bool _has_stash = false;
 	AudioFeedWriter _writer;
-	AudioPipeline _pipeline;
+	AudioPipeline _pipelines[SLOTS];
+	bool _taken[SLOTS] = {};
 	std::vector<const float *> _sources;
 	double _audio_end = -1;
 	bool _padded = false;

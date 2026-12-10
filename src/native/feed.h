@@ -11,6 +11,7 @@
 #include <thread>
 
 static constexpr int FEED_MESSAGE_SIZE = 128;
+static constexpr int FEED_MAX_READERS = 8;
 
 template <typename F>
 inline void
@@ -39,6 +40,15 @@ seqRead (const std::atomic<uint32_t> &seq, F &&read)
 	}
 }
 
+// Written only by the reader that holds the slot.
+struct FeedReaderControl {
+	std::atomic<uint32_t> seq;
+	std::atomic<uint64_t> epoch;
+	std::atomic<int32_t> preferred;
+	std::atomic<int32_t> open;
+	std::atomic<int32_t> waiting;
+};
+
 // Lives in the addon: the feed's SharedArrayBuffer only holds its id and the addon's random tag, so there is no protocol for anyone else to implement.
 // Each of the two writers (the file's thread and the reader) has its own sequence counter,
 // so readers on other threads retry instead of taking a lock.
@@ -56,13 +66,14 @@ struct FeedControl {
 	std::atomic<int64_t> seek_requested;
 	std::atomic<int64_t> applied;
 
-	std::atomic<uint32_t> reader_seq;
-	std::atomic<uint64_t> epoch;
-	std::atomic<int32_t> reader_open;
+	// The slot of the reader that the feed's position and consumption follow, or -1, along with that reader's epoch.
+	std::atomic<int32_t> primary;
+	std::atomic<uint64_t> primary_epoch;
+
+	FeedReaderControl readers[FEED_MAX_READERS];
 
 	// The waiting side sets its flag, and the other side wakes it only when it exchanges the flag from 1 to 0.
 	std::atomic<int32_t> writer_waiting;
-	std::atomic<int32_t> reader_waiting;
 
 	bool pending () const
 	{
@@ -76,11 +87,12 @@ struct FeedControl {
 		return applied.load(std::memory_order_acquire) < value;
 	}
 
-	uint64_t readerEpoch () const
+	uint64_t readerEpoch (int slot) const
 	{
+		const FeedReaderControl &reader = readers[slot];
 		uint64_t value = 0;
-		seqRead(reader_seq, [&] () {
-			value = epoch.load(std::memory_order_relaxed);
+		seqRead(reader.seq, [&] () {
+			value = reader.epoch.load(std::memory_order_relaxed);
 		});
 		return value;
 	}
@@ -118,21 +130,25 @@ struct FeedState {
 
 	bool setWriter (const void *owner, std::function<void ()> wake);
 	bool clearWriter (const void *owner);
-	uint64_t setReader (const void *owner, std::function<void ()> wake, FeedDataRef block);
-	void clearReader (const void *owner);
-	FeedDataRef block (uint64_t *epoch);
+	uint64_t setReader (int slot, const void *owner, std::function<void ()> wake, FeedDataRef block);
+	void clearReader (int slot, const void *owner);
+	FeedDataRef block (int slot, uint64_t *epoch);
 	// Call the wake with _targets_mutex held, so the wakes may take only leaf locks, and once clearWriter or clearReader returns no wake to that side is running or can start.
 	void wakeWriter ();
-	void wakeReader ();
+	void wakeReaders (uint32_t slots);
 
 private:
+	struct Reader {
+		const void *owner = nullptr;
+		std::function<void ()> wake;
+		FeedDataRef block;
+		uint64_t epoch = 0;
+	};
+
 	std::mutex _targets_mutex;
 	const void *_writer = nullptr;
 	std::function<void ()> _wake_writer;
-	const void *_reader = nullptr;
-	std::function<void ()> _wake_reader;
-	FeedDataRef _block;
-	uint64_t _epoch = 0;
+	Reader _readers[FEED_MAX_READERS];
 };
 
 using FeedRef = std::shared_ptr<FeedState>;

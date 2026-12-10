@@ -75,34 +75,37 @@ FeedState::clearWriter (const void *owner)
 }
 
 uint64_t
-FeedState::setReader (const void *owner, std::function<void ()> wake, FeedDataRef block)
+FeedState::setReader (int slot, const void *owner, std::function<void ()> wake, FeedDataRef block)
 {
 	const uint64_t epoch = next_epoch.fetch_add(1);
 	std::unique_lock<std::mutex> lock(_targets_mutex);
-	_reader = owner;
-	_wake_reader = std::move(wake);
-	_block = std::move(block);
-	_epoch = epoch;
+	Reader &reader = _readers[slot];
+	reader.owner = owner;
+	reader.wake = std::move(wake);
+	reader.block = std::move(block);
+	reader.epoch = epoch;
 	return epoch;
 }
 
 void
-FeedState::clearReader (const void *owner)
+FeedState::clearReader (int slot, const void *owner)
 {
 	std::unique_lock<std::mutex> lock(_targets_mutex);
-	if (_reader != owner) { return; }
-	_reader = nullptr;
-	_wake_reader = nullptr;
-	_block = nullptr;
+	Reader &reader = _readers[slot];
+	if (reader.owner != owner) { return; }
+	reader.owner = nullptr;
+	reader.wake = nullptr;
+	reader.block = nullptr;
 }
 
 FeedDataRef
-FeedState::block (uint64_t *epoch)
+FeedState::block (int slot, uint64_t *epoch)
 {
 	std::unique_lock<std::mutex> lock(_targets_mutex);
-	if (!_block) { return nullptr; }
-	*epoch = _epoch;
-	return _block;
+	const Reader &reader = _readers[slot];
+	if (!reader.block) { return nullptr; }
+	*epoch = reader.epoch;
+	return reader.block;
 }
 
 void
@@ -113,10 +116,13 @@ FeedState::wakeWriter ()
 }
 
 void
-FeedState::wakeReader ()
+FeedState::wakeReaders (uint32_t slots)
 {
+	if (slots == 0) { return; }
 	std::unique_lock<std::mutex> lock(_targets_mutex);
-	if (_wake_reader) { _wake_reader(); }
+	for (int i = 0; i < FEED_MAX_READERS; i++) {
+		if ((slots & (1u << i)) && _readers[i].wake) { _readers[i].wake(); }
+	}
 }
 
 void

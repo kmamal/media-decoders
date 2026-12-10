@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -125,14 +126,14 @@ struct AudioRig {
 	explicit AudioRig (int64_t capacity)
 	{
 		CHECK(reader.claim(feed));
-		reader.start(RATE, 2, false, capacity, [] () {});
+		reader.start(RATE, 2, false, capacity, false, [] () {});
 		std::unique_lock<std::mutex> lock(mutex);
 		writer.attach(feed, 1, false, 0, 0, 0);
 		double time = 0;
 		writer.takeReaderChange(0, &time);
-		CHECK(writer.rate() == RATE);
-		CHECK(writer.capacity() == capacity);
-		writer.setChannels(2, 0);
+		CHECK(writer.rate(0) == RATE);
+		CHECK(writer.capacity(0) == capacity);
+		writer.setChannels(0, 2, 0);
 	}
 
 	~AudioRig ()
@@ -152,7 +153,7 @@ struct AudioRig {
 			right[static_cast<size_t>(i)] = -(base + static_cast<float>(i));
 		}
 		const float *planes[2] = { left.data(), right.data() };
-		return writer.write(planes, count);
+		return writer.write(0, planes, count);
 	}
 
 	// Stands in for the file's mutex, which the writer side always holds.
@@ -330,7 +331,7 @@ testPositionDuringCut ()
 	float *out[2] = { left.data(), right.data() };
 	CHECK(rig.reader.read(out, 2, left.size(), 1, 1) == left.size());
 
-	header->reading.store(1);
+	header->rings[0].reading.store(1);
 	{
 		std::unique_lock<std::mutex> lock(rig.mutex);
 		rig.writer.request(1, 0);
@@ -347,19 +348,19 @@ testPositionDuringCut ()
 	for (;;) {
 		int64_t write = 0;
 		seqRead(header->control.writer_seq, [&] () {
-			write = header->write_index.load(relaxed);
+			write = header->rings[0].write_index.load(relaxed);
 		});
 		if (write == first) { break; }
 		std::this_thread::yield();
 	}
-	seqWrite(header->control.reader_seq, [&] () {
-		header->consumed.store(static_cast<double>(first + 10), relaxed);
+	seqWrite(header->control.readers[0].seq, [&] () {
+		header->rings[0].consumed.store(static_cast<double>(first + 10), relaxed);
 	});
 	const AudioFeedPosition during = audioFeedPosition(header, 0);
 	CHECK(during.has && !during.ended && during.segment == 0);
 	CHECK(std::fabs(during.time * AudioRig::RATE - static_cast<double>(first)) < 1e-6);
 
-	header->reading.store(0);
+	header->rings[0].reading.store(0);
 	cutter.join();
 	CHECK(result == LoopCut::Pending);
 	const AudioFeedPosition after = audioFeedPosition(header, 0);
@@ -367,75 +368,318 @@ testPositionDuringCut ()
 	std::printf("position during a cut: ok\n");
 }
 
-struct VideoRig {
+void
+testAudioReaders ()
+{
+	constexpr int THREADS = 3;
+	constexpr int SESSIONS = 40;
+	constexpr int RATE = 48000;
+	const int64_t total = int64_t(1) << 20;
+	std::mutex mutex;
+	AudioFeedStateRef feed = createAudioFeedState();
+	AudioFeedWriter writer;
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		writer.attach(feed, 1, false, 0, 0, 0);
+	}
+
+	std::atomic<bool> done { false };
+	std::atomic<int> joins { 0 };
+	std::atomic<int> seeks { 0 };
+	std::thread file([&] () {
+		std::vector<float> left(700);
+		std::vector<float> right(700);
+		int64_t written = 0;
+		int64_t segment = 0;
+		std::mt19937 rng(seed + 5);
+		while (!done.load()) {
+			std::unique_lock<std::mutex> lock(mutex);
+			double time = 0;
+			if (writer.takeReaderChange(static_cast<double>(written) / RATE, &time)) {
+				segment += 1;
+				written = static_cast<int64_t>(std::llround(time * RATE));
+				writer.reset(static_cast<double>(written) / RATE, segment, true, 0);
+				seeks.fetch_add(1);
+			}
+			const uint32_t added = writer.takeAdded();
+			if (added && !writer.finished()) {
+				for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
+					if (added & (1u << s)) {
+						writer.padUntil(s, static_cast<double>(written) / RATE);
+						joins.fetch_add(1);
+					}
+				}
+			}
+			bool padding = false;
+			int64_t count = std::min<int64_t>(static_cast<int64_t>(rng() % 700) + 1, total - written);
+			bool any = false;
+			for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
+				if (!writer.live(s)) { continue; }
+				writer.setChannels(s, 2, segment);
+				if (writer.padRemaining(s) > 0) { writer.writePad(s); }
+				if (writer.padRemaining(s) > 0) { padding = true; }
+				count = std::min(count, writer.freeFrames(s));
+				any = true;
+			}
+			if (any && !padding && count > 0) {
+				for (int64_t i = 0; i < count; i++) {
+					left[static_cast<size_t>(i)] = static_cast<float>(written + i + 1);
+					right[static_cast<size_t>(i)] = -left[static_cast<size_t>(i)];
+				}
+				const float *planes[2] = { left.data(), right.data() };
+				for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
+					if (writer.live(s)) { CHECK(writer.write(s, planes, count) == count); }
+				}
+				written += count;
+			}
+			if (written == total && !writer.finished()) { writer.finish(); }
+			lock.unlock();
+			std::this_thread::yield();
+		}
+		std::unique_lock<std::mutex> lock(mutex);
+		writer.detach(true);
+	});
+
+	std::vector<std::thread> readers;
+	std::atomic<int64_t> received { 0 };
+	for (int t = 0; t < THREADS; t++) {
+		readers.emplace_back([&, t] () {
+			std::mt19937 rng(seed + 6 + static_cast<unsigned>(t));
+			std::vector<float> left(512);
+			std::vector<float> right(512);
+			float *out[2] = { left.data(), right.data() };
+			for (int session = 0; session < SESSIONS; session++) {
+				AudioFeedReaderCore reader;
+				CHECK(reader.claim(feed));
+				reader.start(RATE, 2, false, 1024 + static_cast<int64_t>(rng() % 4096), rng() % 2 == 0, [] () {});
+				const int64_t want = static_cast<int64_t>(rng() % 30000);
+				int64_t got = 0;
+				float last = 0;
+				while (got < want) {
+					const size_t frames = rng() % 512 + 1;
+					const size_t count = reader.read(out, 2, frames, 1, 1);
+					for (size_t i = 0; i < count; i++) {
+						CHECK(right[i] == -left[i]);
+						if (last == 0) { last = left[i]; }
+						else { CHECK(left[i] == last + 1); last = left[i]; }
+					}
+					for (size_t i = count; i < frames; i++) { CHECK(left[i] == 0 && right[i] == 0); }
+					got += static_cast<int64_t>(count);
+					reader.primary();
+					if (count > 0) { continue; }
+					if (reader.ended()) { break; }
+					std::this_thread::yield();
+				}
+				received.fetch_add(got);
+				reader.close();
+				pause(rng, 64);
+			}
+		});
+	}
+	for (std::thread &reader : readers) { reader.join(); }
+	done.store(true);
+	file.join();
+	FeedHub::destroy(feed->control.id);
+	std::printf("audio readers: ok, %d joins, %d seeks, %lld frames read\n", joins.load(), seeks.load(), static_cast<long long>(received.load()));
+}
+
+uint8_t
+videoPattern (int64_t number)
+{
+	return static_cast<uint8_t>(number % 251);
+}
+
+struct VideoReader {
 	static constexpr int SLOTS = 4;
 	static constexpr size_t SIZE = 256;
 
-	explicit VideoRig (ReadMode mode)
-		: buffers(SLOTS, std::vector<uint8_t>(SIZE))
+	VideoReader () : buffers(SLOTS, std::vector<uint8_t>(SIZE)) {}
+
+	bool open (const VideoFeedStateRef &feed, ReadMode mode)
 	{
+		if (!core.claim(feed)) { return false; }
 		std::vector<uint8_t *> data;
 		for (std::vector<uint8_t> &buffer : buffers) { data.push_back(buffer.data()); }
-		CHECK(reader.claim(feed));
-		reader.start(FrameLayout(), data, mode, [] () {});
+		core.start(FrameLayout(), data, mode, [] () {});
+		return true;
+	}
+
+	void checkLeased (int slot)
+	{
+		const int64_t number = core.frame(slot).number;
+		const uint8_t *data = buffers[static_cast<size_t>(slot)].data();
+		for (int pass = 0; pass < 3; pass++) {
+			for (size_t i = 0; i < SIZE; i++) { CHECK(data[i] == videoPattern(number)); }
+			CHECK(core.frame(slot).number == number);
+			std::this_thread::yield();
+		}
+	}
+
+	std::vector<std::vector<uint8_t>> buffers;
+	VideoFeedReaderCore core;
+};
+
+struct VideoRig {
+	static constexpr int SLOTS = VideoReader::SLOTS;
+
+	explicit VideoRig (ReadMode mode, int count = 1)
+	{
+		for (int i = 0; i < count; i++) {
+			readers.push_back(std::make_unique<VideoReader>());
+			CHECK(readers.back()->open(feed, mode));
+		}
 		std::unique_lock<std::mutex> lock(mutex);
 		writer.attach(feed, 1, 0, 16, 16);
 		writer.takeReaderChange();
-		CHECK(writer.block() != nullptr);
+		CHECK(writer.hasBlock());
 	}
 
 	~VideoRig ()
 	{
-		reader.close();
+		for (std::unique_ptr<VideoReader> &reader : readers) { reader->core.close(); }
 		std::unique_lock<std::mutex> lock(mutex);
 		writer.detach(true);
 		FeedHub::destroy(feed->control.id);
 	}
 
-	static uint8_t pattern (int64_t number) { return static_cast<uint8_t>(number % 251); }
+	VideoFeedReaderCore &reader () { return readers[0]->core; }
+	void checkLeased (int slot) { readers[0]->checkLeased(slot); }
 
 	bool produce (int64_t number, double timestamp, int64_t segment, std::deque<OutFrame> *ready)
 	{
 		std::unique_lock<std::mutex> lock(mutex);
-		const int slot = writer.acquire();
-		if (slot < 0) { return false; }
-		const VideoFeedBlockRef block = writer.block();
+		VideoTargets targets;
+		if (!writer.acquire(&targets)) { return false; }
 		lock.unlock();
-		{
-			std::unique_lock<std::mutex> pixels(block->mutex);
-			if (block->alive) { std::memset(block->slots[slot].data, pattern(number), SIZE); }
+		for (int i = 0; i < targets.count; i++) {
+			const VideoTargets::Target &target = targets.items[i];
+			std::unique_lock<std::mutex> pixels(target.block->mutex);
+			if (target.block->alive) { std::memset(target.block->slots[target.buffer].data, videoPattern(number), VideoReader::SIZE); }
 		}
 		lock.lock();
 		OutFrame frame;
 		frame.timestamp = timestamp;
 		frame.duration = 0.01;
 		frame.segment = segment;
-		writer.publish(slot, frame);
+		if (!writer.publish(targets, frame)) { return false; }
 		CHECK(frame.number == number);
 		ready->push_back(frame);
 		if (ready->size() > SLOTS) { ready->pop_front(); }
 		return true;
 	}
 
-	void checkLeased (int slot)
-	{
-		const OutFrame &frame = reader.frame(slot);
-		const int64_t number = frame.number;
-		const uint8_t *data = buffers[static_cast<size_t>(slot)].data();
-		for (int pass = 0; pass < 3; pass++) {
-			for (size_t i = 0; i < SIZE; i++) { CHECK(data[i] == pattern(number)); }
-			CHECK(reader.frame(slot).number == number);
-			std::this_thread::yield();
-		}
-	}
-
 	// Stands in for the file's mutex, which the writer side always holds.
 	std::mutex mutex;
 	VideoFeedStateRef feed = createVideoFeedState();
 	VideoFeedWriter writer;
-	VideoFeedReaderCore reader;
-	std::vector<std::vector<uint8_t>> buffers;
+	std::vector<std::unique_ptr<VideoReader>> readers;
 };
+
+void
+testAudioOverrun ()
+{
+	constexpr int RATE = 48000;
+	constexpr int64_t BUFFER = 4096;
+	const int64_t total = int64_t(1) << 19;
+	std::mutex mutex;
+	AudioFeedStateRef feed = createAudioFeedState();
+	AudioFeedWriter writer;
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		writer.attach(feed, 1, false, 0, 0, 0);
+	}
+
+	AudioFeedReaderCore stalled;
+	CHECK(stalled.claim(feed));
+	stalled.start(RATE, 2, false, BUFFER, true, [] () {});
+	AudioFeedReaderCore playing;
+	CHECK(playing.claim(feed));
+	playing.start(RATE, 2, false, BUFFER, false, [] () {});
+
+	std::atomic<bool> done { false };
+	std::thread file([&] () {
+		std::vector<float> left(700);
+		std::vector<float> right(700);
+		int64_t written = 0;
+		std::mt19937 rng(seed + 9);
+		while (!done.load()) {
+			std::unique_lock<std::mutex> lock(mutex);
+			double time = 0;
+			writer.takeReaderChange(0, &time);
+			writer.takeAdded();
+			writer.trackProgress();
+			int64_t count = std::min<int64_t>(static_cast<int64_t>(rng() % 700) + 1, total - written);
+			for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
+				if (!writer.live(s)) { continue; }
+				writer.setChannels(s, 2, 0);
+				if (writer.freeFrames(s) < writer.capacity(s) / 4) { writer.overrun(s, count); }
+				count = std::min(count, writer.freeFrames(s));
+			}
+			if (count > 0) {
+				for (int64_t i = 0; i < count; i++) {
+					left[static_cast<size_t>(i)] = static_cast<float>(written + i + 1);
+					right[static_cast<size_t>(i)] = -left[static_cast<size_t>(i)];
+				}
+				const float *planes[2] = { left.data(), right.data() };
+				for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
+					if (writer.live(s)) { CHECK(writer.write(s, planes, count) == count); }
+				}
+				written += count;
+			}
+			if (written == total && !writer.finished()) { writer.finish(); }
+			lock.unlock();
+			std::this_thread::yield();
+		}
+		std::unique_lock<std::mutex> lock(mutex);
+		writer.detach(true);
+	});
+
+	std::vector<float> left(512);
+	std::vector<float> right(512);
+	float *out[2] = { left.data(), right.data() };
+	const auto read = [&] (AudioFeedReaderCore &reader, float *last, int64_t want) {
+		int64_t got = 0;
+		while (got < want && !reader.ended()) {
+			const size_t count = reader.read(out, 2, 256, 1, 1);
+			for (size_t i = 0; i < count; i++) {
+				CHECK(right[i] == -left[i]);
+				CHECK(*last == 0 || left[i] == *last + 1);
+				*last = left[i];
+			}
+			got += static_cast<int64_t>(count);
+			if (count == 0) { std::this_thread::yield(); }
+		}
+		return got;
+	};
+
+	float stalled_last = 0;
+	float playing_last = 0;
+	while (stalled_last < static_cast<float>(BUFFER)) { read(stalled, &stalled_last, 1); }
+	CHECK(stalled.primary());
+	read(playing, &playing_last, total / 2);
+	CHECK(playing_last >= static_cast<float>(total / 2));
+	CHECK(playing.primary());
+	CHECK(!stalled.primary());
+
+	const auto skip = [&] () {
+		left[0] = 0;
+		size_t count = 0;
+		while (count == 0) { count = stalled.read(out, 2, 1, 1, 1); }
+		CHECK(left[0] > stalled_last + 1);
+		stalled_last = left[0];
+	};
+	skip();
+	while (!stalled.primary()) { read(stalled, &stalled_last, 1); }
+	CHECK(read(playing, &playing_last, total) > 0);
+	CHECK(playing_last == static_cast<float>(total));
+	CHECK(playing.ended());
+
+	done.store(true);
+	file.join();
+	stalled.close();
+	playing.close();
+	std::printf("audio overrun: ok\n");
+}
 
 void
 testVideoRead ()
@@ -467,14 +711,14 @@ testVideoRead ()
 
 	std::set<int64_t> seen;
 	for (;;) {
-		const int slot = rig.reader.tryRead();
+		const int slot = rig.reader().tryRead();
 		if (slot >= 0) {
 			rig.checkLeased(slot);
-			CHECK(seen.insert(rig.reader.frame(slot).number).second);
-			rig.reader.release(slot);
+			CHECK(seen.insert(rig.reader().frame(slot).number).second);
+			rig.reader().release(slot);
 			continue;
 		}
-		if (done.load() && (rig.reader.ended() || !rig.reader.attached())) { break; }
+		if (done.load() && (rig.reader().ended() || !rig.reader().attached())) { break; }
 		std::this_thread::yield();
 	}
 
@@ -490,9 +734,9 @@ testVideoReadSeek ()
 	for (int64_t number = 0; number < VideoRig::SLOTS; number++) {
 		CHECK(rig.produce(number, static_cast<double>(number) * 0.01, 0, &ready));
 	}
-	const int first = rig.reader.tryRead();
-	CHECK(first >= 0 && rig.reader.frame(first).number == 0);
-	rig.reader.release(first);
+	const int first = rig.reader().tryRead();
+	CHECK(first >= 0 && rig.reader().frame(first).number == 0);
+	rig.reader().release(first);
 	ready.pop_front();
 
 	const double target = 0.01;
@@ -501,13 +745,13 @@ testVideoReadSeek ()
 		rig.writer.request(1, 1);
 	}
 	for (;;) {
-		const int slot = rig.reader.tryRead();
+		const int slot = rig.reader().tryRead();
 		if (slot < 0) { break; }
-		rig.reader.release(slot);
+		rig.reader().release(slot);
 	}
 	{
 		std::unique_lock<std::mutex> lock(rig.mutex);
-		for (const OutFrame &frame : ready) {
+		for (OutFrame &frame : ready) {
 			if (frame.timestamp + frame.duration <= target + 1e-6) { rig.writer.takeBack(frame); }
 			else { rig.writer.relabel(frame, 1); }
 		}
@@ -517,11 +761,11 @@ testVideoReadSeek ()
 
 	std::vector<int64_t> numbers;
 	for (;;) {
-		const int slot = rig.reader.tryRead();
+		const int slot = rig.reader().tryRead();
 		if (slot < 0) { break; }
-		CHECK(rig.reader.frame(slot).segment == 1);
-		numbers.push_back(rig.reader.frame(slot).number);
-		rig.reader.release(slot);
+		CHECK(rig.reader().frame(slot).segment == 1);
+		numbers.push_back(rig.reader().frame(slot).number);
+		rig.reader().release(slot);
 	}
 	CHECK((numbers == std::vector<int64_t> { 1, 2, 3 }));
 	std::printf("video slots (read across a seek): ok\n");
@@ -579,10 +823,10 @@ testVideoAt ()
 	int64_t last = -1;
 	double time = 0;
 	for (;;) {
-		const VideoFeedAt found = rig.reader.at(std::nullopt, std::nullopt, time);
+		const VideoFeedAt found = rig.reader().at(std::nullopt, std::nullopt, time);
 		if (found.frame >= 0) {
 			rig.checkLeased(found.frame);
-			const int64_t number = rig.reader.frame(found.frame).number;
+			const int64_t number = rig.reader().frame(found.frame).number;
 			if (number != last) { leased += 1; }
 			last = number;
 		}
@@ -593,6 +837,97 @@ testVideoAt ()
 
 	writer.join();
 	std::printf("video slots (at): ok, %lld frames shown\n", static_cast<long long>(leased));
+}
+
+
+void
+testVideoReaders ()
+{
+	VideoRig rig(ReadMode::At, 2);
+	const int64_t total = 20000;
+	const double step = 0.01;
+	std::atomic<bool> done { false };
+	std::atomic<double> shown { 0 };
+	std::atomic<int> joins { 0 };
+
+	std::thread writer([&] () {
+		std::deque<OutFrame> ready;
+		int64_t number = 0;
+		int64_t index = 0;
+		while (index < total) {
+			const double timestamp = static_cast<double>(index) * step;
+			bool behind = false;
+			{
+				std::unique_lock<std::mutex> lock(rig.mutex);
+				if (rig.writer.takeReaderChange()) {
+					ready.clear();
+					joins += 1;
+				}
+				behind = rig.writer.behindReader(0, timestamp + step);
+				if (behind) { rig.writer.noteEnd(0, timestamp + step); }
+			}
+			if (behind) {
+				index += 1;
+				continue;
+			}
+			if (!rig.produce(number, timestamp, 0, &ready)) {
+				std::this_thread::yield();
+				continue;
+			}
+			number += 1;
+			index += 1;
+		}
+		std::unique_lock<std::mutex> lock(rig.mutex);
+		rig.writer.finish();
+		done.store(true);
+	});
+
+	std::atomic<int64_t> leased { 0 };
+	std::vector<std::thread> readers;
+	for (int i = 0; i < 2; i++) {
+		readers.emplace_back([&, i] () {
+			VideoReader &reader = *rig.readers[static_cast<size_t>(i)];
+			int64_t last = -1;
+			double time = 0;
+			for (;;) {
+				const VideoFeedAt found = reader.core.at(std::nullopt, std::nullopt, time);
+				if (found.frame >= 0) {
+					reader.checkLeased(found.frame);
+					const int64_t number = reader.core.frame(found.frame).number;
+					if (number != last) { leased += 1; }
+					last = number;
+				}
+				if (found.ended) { break; }
+				time += step / 4;
+				if (i == 0) { shown.store(time); }
+				std::this_thread::yield();
+			}
+		});
+	}
+
+	std::thread joiner([&] () {
+		std::mt19937 rng(seed + 6);
+		while (!done.load()) {
+			VideoReader extra;
+			if (!extra.open(rig.feed, ReadMode::At)) {
+				std::this_thread::yield();
+				continue;
+			}
+			double time = shown.load();
+			const unsigned count = rng() % 400;
+			for (unsigned i = 0; i < count && !done.load(); i++) {
+				const VideoFeedAt found = extra.core.at(std::nullopt, std::nullopt, time);
+				if (found.frame >= 0) { extra.checkLeased(found.frame); }
+				time += step / 4;
+				std::this_thread::yield();
+			}
+		}
+	});
+
+	writer.join();
+	for (std::thread &thread : readers) { thread.join(); }
+	joiner.join();
+	std::printf("video readers: ok, %d joins, %lld frames shown\n", joins.load(), static_cast<long long>(leased.load()));
 }
 
 }
@@ -608,8 +943,11 @@ main (int argc, char **argv)
 	testAudioRing(false);
 	testCutAtLoop();
 	testPositionDuringCut();
+	testAudioReaders();
+	testAudioOverrun();
 	testVideoRead();
 	testVideoReadSeek();
 	testVideoAt();
+	testVideoReaders();
 	return 0;
 }

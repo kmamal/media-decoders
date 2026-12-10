@@ -15,8 +15,17 @@ enum class ReadMode : int32_t {
 	At = 2,
 };
 
+struct VideoReaderPosition {
+	std::atomic<int32_t> mode;
+	std::atomic<int32_t> has_position;
+	std::atomic<uint64_t> file;
+	std::atomic<int64_t> segment;
+	std::atomic<double> time;
+};
+
 struct VideoFeedState : FeedState {
 	static constexpr FeedKind KIND = FeedKind::Video;
+	static constexpr int MAX_READERS = FEED_MAX_READERS;
 
 	std::atomic<uint64_t> file;
 	std::atomic<int64_t> segment;
@@ -24,11 +33,7 @@ struct VideoFeedState : FeedState {
 	std::atomic<int64_t> end_segment;
 	std::atomic<double> end_time;
 
-	std::atomic<int32_t> mode;
-	std::atomic<int32_t> has_position;
-	std::atomic<uint64_t> position_file;
-	std::atomic<int64_t> position_segment;
-	std::atomic<double> position_time;
+	VideoReaderPosition positions[FEED_MAX_READERS];
 };
 
 using VideoFeedStateRef = std::shared_ptr<VideoFeedState>;

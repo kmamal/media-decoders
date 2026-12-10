@@ -22,7 +22,7 @@ public:
 	int64_t generation () const { return _generation; }
 
 	virtual FeedRef feed () const = 0;
-	virtual bool detach (bool owned);
+	virtual uint32_t detach (bool owned);
 	virtual void reset (double time, int64_t segment, bool drop, double duration) = 0;
 	virtual void reopen () = 0;
 	virtual void finish () = 0;
@@ -30,12 +30,11 @@ public:
 
 	void request (int64_t serial, int64_t seek_serial);
 	void applied (int64_t serial);
-	bool takeReaderNotify ();
+	uint32_t takeReaderNotify ();
 	void armWaiting ();
-	bool readerChanged ();
 
 protected:
-	void _bind (FeedControl *control, uint64_t file);
+	void _bind (FeedControl *control, uint64_t file, int reader_slots);
 
 	template <typename F>
 	void _publishAttach (F &&fields)
@@ -50,19 +49,20 @@ protected:
 		});
 	}
 
-	bool _readerCurrent ();
-	void _wakeReader ();
+	bool _readerOpen (int slot) const;
+	void _wakeReader (int slot);
+	void _wakeReaders ();
 	void _writeFailure (int code, const std::string &message);
 
 	FeedControl *_control = nullptr;
-	uint64_t _epoch = 0;
+	int _reader_slots = 0;
 	uint64_t _id = 0;
 	uint64_t _file = 0;
 	int64_t _generation = -1;
 	bool _attached = false;
 	bool _finished = false;
 	bool _failure_written = false;
-	bool _notify_reader = false;
+	uint32_t _notify_readers = 0;
 };
 
 #endif // _MEDIA_DECODERS_FEED_LINK_H_

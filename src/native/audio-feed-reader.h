@@ -19,6 +19,7 @@ private:
 	Napi::Value ready (const Napi::CallbackInfo &info);
 	Napi::Value getChannels (const Napi::CallbackInfo &info);
 	Napi::Value getEnded (const Napi::CallbackInfo &info);
+	Napi::Value getPrimary (const Napi::CallbackInfo &info);
 
 	void _release () {}
 };

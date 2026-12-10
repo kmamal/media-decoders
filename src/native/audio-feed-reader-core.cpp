@@ -6,42 +6,54 @@
 AudioFeedPosition
 audioFeedPosition (AudioFeedState *header, double lag)
 {
-	const int64_t requested = header->control.requested.load(std::memory_order_acquire);
-	const bool pending = header->control.pending();
-	double consumed = 0;
-	seqRead(header->control.reader_seq, [&] () {
-		consumed = header->consumed.load(std::memory_order_relaxed);
-	});
+	FeedControl &control = header->control;
+	const int64_t requested = control.requested.load(std::memory_order_acquire);
+	const bool pending = control.pending();
 
 	bool has = false;
 	AudioFeedEntry entry;
 	int64_t end = -1;
-	double heard = consumed - lag;
-	seqRead(header->control.writer_seq, [&] () {
-		end = header->end_index.load(std::memory_order_relaxed);
-		const int64_t write = header->write_index.load(std::memory_order_relaxed);
-		heard = std::min(consumed, static_cast<double>(write)) - lag;
-		if (lag < 0) {
-			const double start = static_cast<double>(header->start_index.load(std::memory_order_relaxed));
-			heard = std::min(std::max(consumed, start) - lag, static_cast<double>(write));
-		}
-		int64_t next = 0;
-		AudioFeedEntry current;
-		has = findAudioFeedEntry(header, consumed, &current, &next);
-		if (has) {
-			double lookup = heard;
-			if (end >= 0 && heard >= static_cast<double>(end)) {
-				const bool empty = write == end && current.index == end;
-				lookup = empty ? static_cast<double>(end) : static_cast<double>(end) - 0.5;
+	double heard = 0;
+	for (;;) {
+		int32_t primary = -1;
+		seqRead(control.writer_seq, [&] () {
+			primary = control.primary.load(std::memory_order_relaxed);
+		});
+		if (primary < 0) { return AudioFeedPosition(); }
+		const AudioFeedRing &ring = header->rings[primary];
+		double consumed = 0;
+		seqRead(control.readers[primary].seq, [&] () {
+			consumed = ring.consumed.load(std::memory_order_relaxed);
+		});
+		bool same = false;
+		seqRead(control.writer_seq, [&] () {
+			same = control.primary.load(std::memory_order_relaxed) == primary;
+			end = ring.end_index.load(std::memory_order_relaxed);
+			const int64_t write = ring.write_index.load(std::memory_order_relaxed);
+			heard = std::min(consumed, static_cast<double>(write)) - lag;
+			if (lag < 0) {
+				const double start = static_cast<double>(ring.start_index.load(std::memory_order_relaxed));
+				heard = std::min(std::max(consumed, start) - lag, static_cast<double>(write));
 			}
-			has = findAudioFeedEntry(header, lookup, &entry, &next);
-		}
-	});
+			int64_t next = 0;
+			AudioFeedEntry current;
+			has = findAudioFeedEntry(ring, consumed, &current, &next);
+			if (has) {
+				double lookup = heard;
+				if (end >= 0 && heard >= static_cast<double>(end)) {
+					const bool empty = write == end && current.index == end;
+					lookup = empty ? static_cast<double>(end) : static_cast<double>(end) - 0.5;
+				}
+				has = findAudioFeedEntry(ring, lookup, &entry, &next);
+			}
+		});
+		if (same) { break; }
+	}
 
 	AudioFeedPosition result;
 	if (!has) { return result; }
 	// This may run on any thread, so it can see a cutAtLoop that is about to be undone because consumed passed it; cutAtLoop runs only inside a request.
-	if (pending || header->control.requested.load(std::memory_order_acquire) != requested) { end = -1; }
+	if (pending || control.requested.load(std::memory_order_acquire) != requested) { end = -1; }
 
 	double time = entry.time;
 	if (heard > static_cast<double>(entry.index) && entry.rate > 0) {
@@ -58,11 +70,11 @@ audioFeedPosition (AudioFeedState *header, double lag)
 
 
 void
-AudioFeedReaderCore::start (int rate, int channels, bool fixed, int64_t frames, std::function<void ()> wake)
+AudioFeedReaderCore::start (int rate, int channels, bool fixed, int64_t frames, bool preferred, std::function<void ()> wake)
 {
 	_rate = rate;
 	_block = std::make_shared<AudioFeedBlock>(channels, fixed, rate, frames);
-	_begin(std::move(wake), _block, [] () {});
+	_begin(std::move(wake), _block, preferred, [] () {});
 }
 
 void
@@ -79,12 +91,13 @@ AudioFeedReaderCore::ended () const
 {
 	if (!_open) { return false; }
 	AudioFeedState *header = _header;
+	const AudioFeedRing &ring = _ring();
 	if (header->control.pending()) { return false; }
-	const double consumed = header->consumed.load(std::memory_order_relaxed);
+	const double consumed = ring.consumed.load(std::memory_order_relaxed);
 	int64_t end = -1;
 	bool attached = false;
 	seqRead(header->control.writer_seq, [&] () {
-		end = header->end_index.load(std::memory_order_relaxed);
+		end = ring.end_index.load(std::memory_order_relaxed);
 		attached = header->control.attached.load(std::memory_order_relaxed) != 0;
 	});
 	return attached && end >= 0 && consumed >= static_cast<double>(end) - 1e-9;
@@ -94,15 +107,16 @@ double
 AudioFeedReaderCore::_skipToStart ()
 {
 	AudioFeedState *header = _header;
-	const double consumed = header->consumed.load(std::memory_order_relaxed);
+	AudioFeedRing &ring = _ring();
+	const double consumed = ring.consumed.load(std::memory_order_relaxed);
 	int64_t start = 0;
 	seqRead(header->control.writer_seq, [&] () {
-		start = header->start_index.load(std::memory_order_relaxed);
+		start = ring.start_index.load(std::memory_order_relaxed);
 	});
 	if (consumed >= static_cast<double>(start)) { return consumed; }
 	const double position = static_cast<double>(start);
-	seqWrite(header->control.reader_seq, [&] () {
-		header->consumed.store(position, std::memory_order_relaxed);
+	seqWrite(_reader().seq, [&] () {
+		ring.consumed.store(position, std::memory_order_relaxed);
 	});
 	_wakeWriter();
 	return position;
@@ -121,14 +135,14 @@ struct ReadState {
 };
 
 static void
-_readState (AudioFeedState *header, double position, uint64_t epoch, ReadState *state)
+_readState (const FeedControl &control, const AudioFeedRing &ring, double position, uint64_t epoch, ReadState *state)
 {
-	const bool pending = header->control.pending();
-	seqRead(header->control.writer_seq, [&] () {
-		state->attached = header->control.attached.load(std::memory_order_relaxed) != 0;
-		state->write = header->write_index.load(std::memory_order_relaxed);
-		state->end = header->end_index.load(std::memory_order_relaxed);
-		state->has = findAudioFeedEntry(header, position, &state->entry, &state->next);
+	const bool pending = control.pending();
+	seqRead(control.writer_seq, [&] () {
+		state->attached = control.attached.load(std::memory_order_relaxed) != 0;
+		state->write = ring.write_index.load(std::memory_order_relaxed);
+		state->end = ring.end_index.load(std::memory_order_relaxed);
+		state->has = findAudioFeedEntry(ring, position, &state->entry, &state->next);
 	});
 	if (state->has && state->entry.epoch != epoch) { state->has = false; }
 	double limit = static_cast<double>(state->write);
@@ -182,8 +196,9 @@ AudioFeedReaderCore::_read (float **out, uint32_t plane_count, size_t stride, si
 	}
 
 	AudioFeedState *header = _header;
+	AudioFeedRing &ring = _ring();
 	// Keeps cutAtLoop from moving write_index back until consumed is stored.
-	header->reading.store(1, std::memory_order_relaxed);
+	ring.reading.store(1, std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_seq_cst);
 	const AudioFeedReadInfo initial = *info;
 	double start_position = 0;
@@ -197,7 +212,7 @@ AudioFeedReaderCore::_read (float **out, uint32_t plane_count, size_t stride, si
 		start_position = _skipToStart();
 		position = start_position;
 
-		_readState(header, position, _epoch, &state);
+		_readState(header->control, ring, position, _epoch, &state);
 
 		written = 0;
 		channels = state.has ? state.entry.channels : 0;
@@ -260,25 +275,27 @@ AudioFeedReaderCore::_read (float **out, uint32_t plane_count, size_t stride, si
 
 			if (!span || !state.at_entry || position < state.limit) { break; }
 			ReadState next;
-			_readState(header, position, _epoch, &next);
+			_readState(header->control, ring, position, _epoch, &next);
 			if (!next.attached || !next.has || next.entry.channels != channels) { break; }
 			state = next;
 		}
 
 		// Pairs with the release fence in AudioFeedWriter::write: if the start moved past this block, the writer may have overwritten it.
 		std::atomic_thread_fence(std::memory_order_acquire);
-		if (static_cast<double>(header->start_index.load(std::memory_order_relaxed)) <= start_position) { break; }
+		if (static_cast<double>(ring.start_index.load(std::memory_order_relaxed)) <= start_position) { break; }
 		*info = initial;
 	}
 
 	for (uint32_t c = 0; c < plane_count; c++) { fill(c, c < used ? written : 0); }
 
-	if (position != start_position) {
-		seqWrite(header->control.reader_seq, [&] () {
-			header->consumed.store(position, std::memory_order_relaxed);
+	const bool starved = state.attached && written < frames && position >= static_cast<double>(state.write) && (state.end < 0 || position < static_cast<double>(state.end));
+	if (position != start_position || starved) {
+		seqWrite(_reader().seq, [&] () {
+			ring.consumed.store(position, std::memory_order_relaxed);
+			if (starved) { ring.starved.store(ring.starved.load(std::memory_order_relaxed) + static_cast<double>(frames - written) * rate, std::memory_order_relaxed); }
 		});
 	}
-	header->reading.store(0, std::memory_order_release);
+	ring.reading.store(0, std::memory_order_release);
 
 	const int64_t used_frames = state.write - static_cast<int64_t>(std::floor(position));
 	if (capacity - used_frames >= capacity / 2) { _wakeWriter(); }
@@ -292,10 +309,11 @@ AudioFeedReaderCore::ready (double frames, double rate)
 	if (!_open) { return true; }
 
 	AudioFeedState *header = _header;
+	const AudioFeedRing &ring = _ring();
 	const double position = _skipToStart();
 
 	ReadState state;
-	_readState(header, position, _epoch, &state);
+	_readState(header->control, ring, position, _epoch, &state);
 	if (!state.attached) { return true; }
 	if (!state.has) { return state.end >= 0 && position >= static_cast<double>(state.end) - 1e-9; }
 
@@ -312,11 +330,11 @@ AudioFeedReaderCore::ready (double frames, double rate)
 		if (!state.at_entry) { break; }
 		at = state.limit;
 		ReadState next;
-		_readState(header, at, _epoch, &next);
+		_readState(header->control, ring, at, _epoch, &next);
 		if (!next.attached || !next.has || next.entry.channels != channels) { return true; }
 		state = next;
 	}
 	if (state.hard) { return true; }
-	const int64_t count = header->log_count.load(std::memory_order_relaxed);
+	const int64_t count = ring.log_count.load(std::memory_order_relaxed);
 	return count - first_slot >= AUDIO_FEED_LOG_SIZE - AUDIO_FEED_LOG_SPARE;
 }

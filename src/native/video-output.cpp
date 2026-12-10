@@ -150,7 +150,7 @@ FrameLayout::make (const std::string &name, int width, int height, FrameLayout *
 }
 
 int
-VideoOutput::convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, bool full_range, OutFrame *out)
+VideoOutput::convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, bool full_range, bool reuse, OutFrame *out)
 {
 	frame->colorspace = defaultColorspace(frame->colorspace, frame->height);
 	frame->color_range = defaultRange(frame->color_range);
@@ -163,8 +163,13 @@ VideoOutput::convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, 
 	const int height = orientation.swap ? layout.width : layout.height;
 	AVFrame *dst = frame;
 	int error = 0;
+	if (!reuse) { scaled_current = false; }
 	if (format != AV_PIX_FMT_YUV420P || frame->format != format || frame->width != width || frame->height != height) {
-		if (scaled && (scaled->format != format || scaled->width != width || scaled->height != height)) { av_frame_free(&scaled); }
+		reuse = reuse && scaled_current && scaled->format == format && scaled->width == width && scaled->height == height;
+		if (scaled && (scaled->format != format || scaled->width != width || scaled->height != height)) {
+			av_frame_free(&scaled);
+			scaled_current = false;
+		}
 		if (!scaled) {
 			scaled = av_frame_alloc();
 			scaled->format = format;
@@ -193,7 +198,10 @@ VideoOutput::convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, 
 		// libswscale gives wrong pixels or writes past the end of a caller's buffer whose stride is the packed row width, so it scales into the FFmpeg-allocated `scaled` frame and the loop below copies the result out.
 		// Seen in FFmpeg 9.0.2 (libswscale 10.1.102) for rgba and yuv420p output; in FFmpeg 9.1 (libswscale 10.5.100) rgba is fixed but yuv420p is still affected.
 		// Once fixed, point `dst` at `data` with the layout's strides when the orientation is the identity, and keep `scaled` and the copy only for rotated or flipped video.
-		error = sws_scale_frame(sws, dst, frame);
+		if (!reuse) {
+			error = sws_scale_frame(sws, dst, frame);
+			scaled_current = error >= 0;
+		}
 		if (error < 0) {
 			fillBlack(layout, data, full_range);
 			return error;

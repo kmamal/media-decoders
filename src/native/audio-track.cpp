@@ -1,12 +1,16 @@
 #include "audio-track.h"
 #include "time-epsilon.h"
+#include <algorithm>
+#include <iterator>
 
 
 AudioTrack::AudioTrack (TrackHost &host, int index, AVStream *stream)
 	: StreamTrack(host, index, stream)
 {
 	_stash = av_frame_alloc();
-	_pipeline.onError = [this] (int error) { _host.reportError(error, averror(error), false, this->index); };
+	for (AudioPipeline &pipeline : _pipelines) {
+		pipeline.onError = [this] (int error) { _host.reportError(error, averror(error), false, this->index); };
+	}
 }
 
 AudioTrack::~AudioTrack ()
@@ -23,8 +27,10 @@ AudioTrack::_openCodec (std::unique_lock<std::mutex> &)
 void
 AudioTrack::_configure (AVCodecContext *)
 {
-	_pipeline.open(stream, _host.startTime());
-	_pipeline.restart(_segment_start);
+	for (AudioPipeline &pipeline : _pipelines) {
+		pipeline.open(stream, _host.startTime());
+		pipeline.restart(_segment_start);
+	}
 }
 
 void
@@ -39,6 +45,7 @@ AudioTrack::_clearDecoder (bool keep_ready)
 {
 	if (_stash) { av_frame_unref(_stash); }
 	_has_stash = false;
+	std::fill(std::begin(_taken), std::end(_taken), false);
 	StreamTrack::clear(keep_ready);
 	_codec.flush();
 }
@@ -47,7 +54,7 @@ void
 AudioTrack::clear (bool keep_ready)
 {
 	_clearDecoder(keep_ready);
-	_pipeline.clear();
+	for (AudioPipeline &pipeline : _pipelines) { pipeline.clear(); }
 	_audio_end = -1;
 }
 
@@ -55,7 +62,7 @@ void
 AudioTrack::restart (double time, bool keep_ready)
 {
 	StreamTrack::restart(time, keep_ready);
-	_pipeline.restart(time);
+	for (AudioPipeline &pipeline : _pipelines) { pipeline.restart(time); }
 }
 
 bool
@@ -68,9 +75,31 @@ AudioTrack::canSeekForward (double time, int64_t)
 void
 AudioTrack::seekForward (double time, int64_t)
 {
-	_pipeline.restart(time);
+	for (AudioPipeline &pipeline : _pipelines) { pipeline.restart(time); }
 	_segment_start = time;
 	_first_in_segment = true;
+}
+
+bool
+AudioTrack::takeReaderChange (double *time)
+{
+	const bool seek = _writer.takeReaderChange(_host.segmentStart(), time);
+	const uint32_t added = _writer.takeAdded();
+	if (seek || !added || _writer.finished()) { return seek; }
+	double from = -1;
+	for (int s = 0; s < SLOTS; s++) {
+		if (!_writer.live(s) || (added & (1u << s))) { continue; }
+		const double next = _pipelines[s].nextTime();
+		if (from < 0 || next < from) { from = next; }
+	}
+	if (from < 0) { return seek; }
+	for (int s = 0; s < SLOTS; s++) {
+		if (!(added & (1u << s))) { continue; }
+		_pipelines[s].restart(from);
+		_writer.padUntil(s, from);
+		_taken[s] = false;
+	}
+	return seek;
 }
 
 bool
@@ -93,7 +122,7 @@ AudioTrack::keepPlaying ()
 		return -1;
 	}
 	_clearDecoder(true);
-	_pipeline.resume();
+	for (AudioPipeline &pipeline : _pipelines) { pipeline.resume(); }
 	return _audio_end;
 }
 
@@ -108,21 +137,38 @@ AudioTrack::cutAtLoop (int64_t *segment)
 bool
 AudioTrack::complete ()
 {
-	if (!drained() || _has_stash) { return false; }
-	if (_pipeline.needsFlush()) { return false; }
-	return _pipeline.pending() == 0 && _writer.silenceRemaining() == 0;
+	if (!drained() || _has_stash || _writer.silencePending()) { return false; }
+	for (int s = 0; s < SLOTS; s++) {
+		if (!_writer.live(s)) { continue; }
+		const AudioPipeline &pipeline = _pipelines[s];
+		if (pipeline.needsFlush() || pipeline.pending() > 0 || _writer.silenceRemaining(s) > 0) { return false; }
+	}
+	return true;
 }
 
 bool
 AudioTrack::hasRoom ()
 {
 	if (!_writer.active()) { return false; }
-	const int64_t free = _writer.freeFrames();
-	if (free >= _writer.capacity() / 4) { return true; }
-	if (_pipeline.pending() > 0) { return free > 0; }
-	if (drained() && !_pipeline.needsFlush()) {
-		const int64_t remaining = _writer.silenceRemaining();
-		return remaining > 0 && free >= remaining;
+	_writer.trackProgress();
+	bool all = true;
+	for (int s = 0; s < SLOTS; s++) {
+		if (!_writer.live(s)) { continue; }
+		const int64_t pending = std::max(_pipelines[s].pending(), _writer.padRemaining(s));
+		if (_writer.freeFrames(s) < _writer.capacity(s) / 4) { _writer.overrun(s, pending); }
+		const int64_t free = _writer.freeFrames(s);
+		if ((_pipelines[s].pending() > 0 || _writer.padRemaining(s) > 0) && free > 0) { return true; }
+		if (free < _writer.capacity(s) / 4) { all = false; }
+	}
+	if (all) { return true; }
+	if (!drained()) { return false; }
+	for (int s = 0; s < SLOTS; s++) {
+		if (_writer.live(s) && _pipelines[s].needsFlush()) { return false; }
+	}
+	for (int s = 0; s < SLOTS; s++) {
+		if (!_writer.live(s)) { continue; }
+		const int64_t remaining = _writer.silenceRemaining(s);
+		if (remaining > 0 && _writer.freeFrames(s) >= remaining) { return true; }
 	}
 	return false;
 }
@@ -130,19 +176,31 @@ AudioTrack::hasRoom ()
 StepResult
 AudioTrack::step (std::unique_lock<std::mutex> &lock)
 {
-	if (_pipeline.pending() > 0) { return _writePending() > 0 ? StepResult::Progress : StepResult::Blocked; }
+	bool pending = false;
+	int64_t written = 0;
+	for (int s = 0; s < SLOTS; s++) {
+		if (!_writer.live(s) || (_pipelines[s].pending() == 0 && _writer.padRemaining(s) == 0)) { continue; }
+		pending = true;
+		written += _writePending(s);
+	}
+	if (pending) { return written > 0 ? StepResult::Progress : StepResult::Blocked; }
 	if (_has_stash) {
 		_handleFrame();
 		return StepResult::Progress;
 	}
 	if (drained()) {
-		if (_pipeline.needsFlush()) {
-			const int error = _pipeline.flush();
+		bool flushed = false;
+		for (int s = 0; s < SLOTS; s++) {
+			if (!_writer.live(s) || !_pipelines[s].needsFlush()) { continue; }
+			flushed = true;
+			const int error = _pipelines[s].flush();
 			if (error < 0) { _host.reportError(error, averror(error), false, index); }
-			return StepResult::Progress;
 		}
-		if (_writer.silenceRemaining() > 0) { return _writer.writeSilence() > 0 ? StepResult::Progress : StepResult::Blocked; }
-		return StepResult::Blocked;
+		if (flushed) { return StepResult::Progress; }
+		for (int s = 0; s < SLOTS; s++) {
+			if (_writer.live(s) && _writer.silenceRemaining(s) > 0) { written += _writer.writeSilence(s); }
+		}
+		return written > 0 ? StepResult::Progress : StepResult::Blocked;
 	}
 
 	Decode work = _take();
@@ -214,23 +272,34 @@ AudioTrack::_commit (const Decode &work)
 void
 AudioTrack::_handleFrame ()
 {
-	const int channels = _writer.outputChannels(_stash->ch_layout.nb_channels);
-	const bool consumed = _pipeline.push(_stash, _writer.rate(), channels);
-	if (_pipeline.channels() > 0) { _writer.setChannels(_pipeline.channels(), _host.currentSegment()); }
-	if (consumed) {
-		if (_pipeline.decodedEnd() >= 0) { _audio_end = _pipeline.decodedEnd(); }
-		av_frame_unref(_stash);
-		_has_stash = false;
+	bool all = true;
+	for (int s = 0; s < SLOTS; s++) {
+		if (!_writer.live(s) || _taken[s]) { continue; }
+		AudioPipeline &pipeline = _pipelines[s];
+		const int channels = _writer.outputChannels(s, _stash->ch_layout.nb_channels);
+		const bool consumed = pipeline.push(_stash, _writer.rate(s), channels);
+		if (pipeline.channels() > 0) { _writer.setChannels(s, pipeline.channels(), _host.currentSegment()); }
+		if (consumed) {
+			_taken[s] = true;
+			if (pipeline.decodedEnd() >= 0) { _audio_end = pipeline.decodedEnd(); }
+		}
+		else { all = false; }
+		if (pipeline.pending() > 0) { _writePending(s); }
 	}
-	if (_pipeline.pending() > 0) { _writePending(); }
+	if (!all) { return; }
+	av_frame_unref(_stash);
+	_has_stash = false;
+	std::fill(std::begin(_taken), std::end(_taken), false);
 }
 
 int64_t
-AudioTrack::_writePending ()
+AudioTrack::_writePending (int slot)
 {
-	_sources.resize(static_cast<size_t>(_pipeline.channels()));
-	for (int c = 0; c < _pipeline.channels(); c++) { _sources[c] = _pipeline.plane(c); }
-	const int64_t written = _writer.write(_sources.data(), _pipeline.pending());
-	_pipeline.consume(written);
+	if (_writer.padRemaining(slot) > 0) { return _writer.writePad(slot); }
+	AudioPipeline &pipeline = _pipelines[slot];
+	_sources.resize(static_cast<size_t>(pipeline.channels()));
+	for (int c = 0; c < pipeline.channels(); c++) { _sources[c] = pipeline.plane(c); }
+	const int64_t written = _writer.write(slot, _sources.data(), pipeline.pending());
+	pipeline.consume(written);
 	return written;
 }

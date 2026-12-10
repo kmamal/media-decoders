@@ -26,7 +26,7 @@ class AudioFeedReaderCore : public FeedReaderCoreBase<AudioFeedState> {
 public:
 	~AudioFeedReaderCore () { close(); }
 
-	void start (int rate, int channels, bool fixed, int64_t frames, std::function<void ()> wake);
+	void start (int rate, int channels, bool fixed, int64_t frames, bool preferred, std::function<void ()> wake);
 	void close ();
 
 	int outputChannels () const { return _block ? _block->channels : 0; }
@@ -38,6 +38,7 @@ public:
 	bool ready (double frames, double rate);
 
 private:
+	AudioFeedRing &_ring () const { return _header->rings[_slot]; }
 	double _skipToStart ();
 	size_t _read (float **out, uint32_t plane_count, size_t stride, size_t frames, double rate, double gain_from, double gain_to, int64_t expected, bool span, AudioFeedReadInfo *block);
 

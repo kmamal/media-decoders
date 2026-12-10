@@ -128,6 +128,7 @@ Because each layer is built on the one below it, a file decodes the same way whi
     - [audioFeedReader.ended](#audiofeedreaderended)
     - [audioFeedReader.error](#audiofeedreadererror)
     - [audioFeedReader.closed](#audiofeedreaderclosed)
+    - [audioFeedReader.primary](#audiofeedreaderprimary)
     - [audioFeedReader.close()](#audiofeedreaderclose)
   - [class VideoFeedConsumer](#class-videofeedconsumer)
     - [Event: 'close'](#video-feed-consumer-event-close)
@@ -252,7 +253,7 @@ Every other error that the library throws or rejects with, except for invalid ar
 - `'ERR_TOO_LONG'` The result of [`decoders.decodeAudio()`](#decodersdecodeaudiosource-options) would be longer than `maxFrames`.
 - `'ERR_TRACK_TYPE'` The track is of the wrong type for the call, such as a video feed [attached](#audiotrackattachfeedfeed) to an audio track.
 - `'ERR_TRACK_BUSY'` The track already has a reader or a feed.
-- `'ERR_FEED_BUSY'` The feed already has a reader.
+- `'ERR_FEED_BUSY'` The feed already has the most readers it can take, which is `8`.
 - `'ERR_ALREADY_ATTACHED'` The feed is already attached to a file, or the file already has a [silent feed](#fileattachsilentfeedfeed).
 - `'ERR_FEED_DESTROYED'` The feed was [destroyed](#feeddestroy).
 - `'ERR_FOREIGN_FEED'` The feed was created by a different copy of this package, because the project has it installed more than once. Feeds only work within the copy that created them.
@@ -803,7 +804,8 @@ They have these properties in addition to anything inherited from [`AudioBlock`]
 
 ## Feeds
 
-A feed is shared memory that one track of a file decodes into, and that one reader consumes, on the same thread or on any other.
+A feed is shared memory that one track of a file decodes into, and that readers consume, on the same thread or on any other.
+A feed can have up to `8` readers at once.
 
 An audio track is attached to an [`AudioFeed`](#class-audiofeed-extends-feed) and read through an [`AudioFeedReader`](#class-audiofeedreader), and a video track is attached to a [`VideoFeed`](#class-videofeed-extends-feed) and read through a [`VideoFeedReader`](#class-videofeedreader-extends-videofeedconsumer) or a [`VideoFeedSampler`](#class-videofeedsampler-extends-videofeedconsumer).
 
@@ -824,6 +826,11 @@ A video feed is read by one of two kinds of reader, each of which allocates a po
 
 - A [`VideoFeedReader`](#class-videofeedreader-extends-videofeedconsumer) hands out every frame in order, through [`read()`](#videofeedreaderreadoptions) and [`tryRead()`](#videofeedreadertryread), for readers that must not skip any, such as encoders.
 - A [`VideoFeedSampler`](#class-videofeedsampler-extends-videofeedconsumer) hands out the frame for a position, through [`at(position)`](#videofeedsampleratposition), for display, and lets the track's thread skip the frames that are already behind it.
+
+Several readers and samplers can read one video feed at once, in any mix of sizes and formats.
+The track decodes each frame once and scales it for each of them.
+Its thread decodes only as far ahead as the reader or sampler that is furthest behind has room for, so one that is open but not being read stalls the others.
+A reader or sampler that opens next to others makes the track decode again from the earliest position that any of them shows, so the others don't miss a frame.
 
 ### Generations
 
@@ -889,11 +896,11 @@ The track that the feed is attached to, or `null` if it is not attached or is a 
 ### feed.detach()
 
 Stops writing to the feed.
-The feed's reader stays open and reads nothing until the feed is attached again.
+The feed's readers stay open and read nothing until the feed is attached again.
 
 ### feed.destroy()
 
-Signals that the feed's native memory can be freed. The call only takes effect after the feed has [detached](#feeddetach) and its reader is closed.
+Signals that the feed's native memory can be freed. The call only takes effect after the feed has [detached](#feeddetach) and all its readers are closed.
 
 This function must be explicitly called when you are done using the feed.
 Because feeds can be copied to other threads, and each thread has its own garbage collector, the cleanup can not be done automatically.
@@ -920,7 +927,7 @@ Instead, [`decoders.createVideoFeed()`](#decoderscreatevideofeed) returns object
 ### decoders.getAudioPosition(feed[, lagFrames])
 
 - `feed:` [`<AudioFeed>`](#class-audiofeed-extends-feed)`|<SharedArrayBuffer>` An audio feed from [`decoders.createAudioFeed()`](#decoderscreateaudiofeed), or its [`buffer`](#feedbuffer).
-- `lagFrames: <number>` How many of the feed's frames the position lies behind what the reader has consumed, or ahead of it if negative. Must be a finite number. Default: `0`
+- `lagFrames: <number>` How many of the feed's frames the position lies behind what the [primary](#audiofeedreaderprimary) reader has consumed, or ahead of it if negative. Must be a finite number. Default: `0`
 - Returns: `<object>`
   - `file: <number>` The [`id`](#fileid) of the file that the sound came from, or `-1` if the feed has no sound yet.
   - `generation: <number>` The [generation](#generations) that wrote the sound, or `-1` if the feed has no sound yet.
@@ -931,7 +938,9 @@ Instead, [`decoders.createVideoFeed()`](#decoderscreatevideofeed) returns object
 Tells where in the file the feed's sound is.
 A player passes the latency of its output as `lagFrames`, to get the position that is being heard, and can hand that to [`videoFeedSampler.at()`](#videofeedsampleratposition) to show the matching picture.
 
-`lagFrames` counts the feed's frames, at the reader's sample rate, before any [`rate`](#audiofeedreaderreadintochannels-options) is applied.
+The position follows the feed's [primary](#audiofeedreaderprimary) reader.
+
+`lagFrames` counts the feed's frames, at the primary reader's sample rate, before any [`rate`](#audiofeedreaderreadintochannels-options) is applied.
 So at a `rate` of `2`, every frame that is heard covers two of them, and a player passes twice its latency.
 
 With a positive `lagFrames`, the position counts back from what the reader has consumed.
@@ -965,6 +974,7 @@ Positions of different feeds can't be ordered this way, because each feed counts
   - `channels: <number>` A fixed number of channels to mix every track to. Must be an integer between `1` and `512`. Default: none
   - `maxChannels: <number>` The most channels to read when `channels` is not set. Tracks with more channels are mixed down to this many. Must be an integer between `1` and `512`. Default: `8`
   - `buffer: <number>` How many seconds of sound the file's thread decodes ahead of the reader. Must be a positive number. Default: `1`
+  - `primary: <boolean>` Whether the reader asks to be the feed's [primary](#audiofeedreaderprimary) reader. Default: `false`
 - Returns: [`<AudioFeedReader>`](#class-audiofeedreader)
 
 Creates the reading side of a feed.
@@ -976,7 +986,15 @@ The `channels` and `maxChannels` options are mutually exclusive.
 The reader allocates its own buffer, of `buffer` × `sampleRate` frames of `channels` or `maxChannels` channels, and at least 256 frames.
 A larger buffer rides out longer stalls of the file's thread, such as a slow network, while a smaller one uses less memory.
 
-Opening a reader is handled like a seek to the current position, whether or not its sample rate is the same as the previous one's.
+Each reader has its own buffer, sample rate and channels, and the file's thread decodes the sound once and converts it for each of them.
+The file's thread decodes only as far ahead as the reader that is furthest behind has room for.
+A reader that stops reading while others go on counts as stalled once the others have played half of its buffer: it stops being primary, and when its buffer is full, its oldest sound is dropped to make room, so it doesn't hold up the others.
+It picks up where the dropped sound ends, and can become primary again once it reads.
+A reader that is the only one open on its feed is never overrun, and the file waits for it instead.
+
+The first reader of a feed is handled like a seek to where the feed's last reader stopped, or to the current position.
+A reader that opens next to others doesn't move them: it starts at the primary reader's position, and is silent until the sound that the others have already buffered has played, after which it hears the same sound as them.
+Closing a reader doesn't disturb the others either.
 
 ## class AudioFeedReader
 
@@ -1063,11 +1081,19 @@ Messages longer than 127 bytes are cut short.
 
 Is `true` once the reader has been closed.
 
+### audioFeedReader.primary
+
+- `<boolean>`
+
+Is `true` while the reader is the feed's primary reader.
+
+The primary reader is the one that [`decoders.getAudioPosition()`](#decodersgetaudiopositionfeed-lagframes) follows, so it is the clock that a player syncs its picture to.
+It is the earliest reader opened with the `primary` option that has received sound, and otherwise the earliest open reader, skipping readers that have [stalled](#decoderscreateaudiofeedreaderfeed-options) while others play.
+When it closes, the role passes on to the next one.
+
 ### audioFeedReader.close()
 
 Closes the reader.
-
-The feed can then be given a new reader.
 
 ## class VideoFeedConsumer
 
@@ -1123,7 +1149,7 @@ Is `true` once the reader or sampler has been closed.
 
 Closes the reader or sampler.
 
-The feed can then be given a new consumer.
+Closing it doesn't disturb the feed's other readers and samplers.
 
 Frames that you still hold keep their pixels, because their buffers belong to them.
 

@@ -7,10 +7,10 @@ VideoFeedReaderCore::start (const FrameLayout &layout, const std::vector<uint8_t
 {
 	_block = std::make_shared<VideoFeedBlock>(layout, data);
 	_leased.assign(data.size(), false);
-	VideoFeedState *header = _header;
-	_begin(std::move(wake), _block, [&] () {
-		header->mode.store(static_cast<int32_t>(mode), std::memory_order_relaxed);
-		if (mode != ReadMode::At) { header->has_position.store(0, std::memory_order_relaxed); }
+	VideoReaderPosition &position = _header->positions[_slot];
+	_begin(std::move(wake), _block, false, [&] () {
+		position.mode.store(static_cast<int32_t>(mode), std::memory_order_relaxed);
+		position.has_position.store(0, std::memory_order_relaxed);
 	});
 }
 
@@ -77,15 +77,15 @@ VideoFeedReaderCore::at (std::optional<uint64_t> file, std::optional<int64_t> wa
 	}
 	const int64_t segment = wanted.value_or(current.segment);
 
-	VideoFeedState *header = _header;
-	seqWrite(header->control.reader_seq, [&] () {
-		header->has_position.store(1, std::memory_order_relaxed);
-		header->position_file.store(current.file, std::memory_order_relaxed);
-		header->position_segment.store(segment, std::memory_order_relaxed);
-		header->position_time.store(time, std::memory_order_relaxed);
+	VideoReaderPosition &position = _header->positions[_slot];
+	seqWrite(_reader().seq, [&] () {
+		position.has_position.store(1, std::memory_order_relaxed);
+		position.file.store(current.file, std::memory_order_relaxed);
+		position.segment.store(segment, std::memory_order_relaxed);
+		position.time.store(time, std::memory_order_relaxed);
 	});
 
-	const bool seeking = header->control.seeking();
+	const bool seeking = _header->control.seeking();
 	bool freed = false;
 	VideoSlot *slots = _block->slots.get();
 	for (;;) {
@@ -131,7 +131,7 @@ VideoFeedReaderCore::at (std::optional<uint64_t> file, std::optional<int64_t> wa
 	}
 	if (_current >= 0) {
 		const OutFrame &frame = slots[_current].frame;
-		if (frame.segment == segment && frame.timestamp <= time + TIME_EPSILON && time < frame.timestamp + frame.duration) { settled = true; }
+		if (frame.segment == segment && frame.timestamp <= time + TIME_EPSILON && time + TIME_EPSILON < frame.timestamp + frame.duration) { settled = true; }
 	}
 
 	result.frame = _current;

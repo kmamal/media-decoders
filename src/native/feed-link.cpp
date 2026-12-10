@@ -2,29 +2,29 @@
 
 
 void
-FeedLink::_bind (FeedControl *control, uint64_t file)
+FeedLink::_bind (FeedControl *control, uint64_t file, int reader_slots)
 {
 	_control = control;
+	_reader_slots = reader_slots;
 	_id = control->id;
 	_file = file;
-	_epoch = 0;
 	_attached = true;
 	_finished = false;
 	_failure_written = false;
 }
 
-// Returns a pending reader notify as a wake for the caller to send, since the writer drops its FeedRef.
-bool
+// Returns the pending reader notifies as wakes for the caller to send, since the writer drops its FeedRef.
+uint32_t
 FeedLink::detach (bool owned)
 {
-	bool wake = _notify_reader;
-	_notify_reader = false;
 	if (owned) {
 		seqWrite(_control->writer_seq, [&] () {
 			_control->attached.store(0, std::memory_order_relaxed);
 		});
-		if (_control->reader_waiting.exchange(0)) { wake = true; }
+		_wakeReaders();
 	}
+	const uint32_t wake = _notify_readers;
+	_notify_readers = 0;
 	_attached = false;
 	return wake;
 }
@@ -41,14 +41,14 @@ FeedLink::applied (int64_t serial)
 {
 	if (_control->applied.load(std::memory_order_relaxed) == serial) { return; }
 	_control->applied.store(serial, std::memory_order_release);
-	_wakeReader();
+	_wakeReaders();
 }
 
-bool
+uint32_t
 FeedLink::takeReaderNotify ()
 {
-	const bool notify = _notify_reader;
-	_notify_reader = false;
+	const uint32_t notify = _notify_readers;
+	_notify_readers = 0;
 	return notify;
 }
 
@@ -59,24 +59,22 @@ FeedLink::armWaiting ()
 }
 
 bool
-FeedLink::readerChanged ()
+FeedLink::_readerOpen (int slot) const
 {
-	if (!_attached || !_control->reader_open.load()) { return false; }
-	return _control->readerEpoch() != _epoch;
-}
-
-bool
-FeedLink::_readerCurrent ()
-{
-	if (!_control->reader_open.load()) { return false; }
-	return _control->readerEpoch() == _epoch;
+	return _control->readers[slot].open.load() != 0;
 }
 
 // Only flags the wake, because this runs under the file's mutex and feed wakes are never sent with it held.
 void
-FeedLink::_wakeReader ()
+FeedLink::_wakeReader (int slot)
 {
-	if (_control->reader_waiting.exchange(0)) { _notify_reader = true; }
+	if (_control->readers[slot].waiting.exchange(0)) { _notify_readers |= 1u << slot; }
+}
+
+void
+FeedLink::_wakeReaders ()
+{
+	for (int i = 0; i < _reader_slots; i++) { _wakeReader(i); }
 }
 
 void
@@ -85,5 +83,5 @@ FeedLink::_writeFailure (int code, const std::string &message)
 	if (_failure_written) { return; }
 	_failure_written = true;
 	_control->writeError(code, message);
-	_wakeReader();
+	_wakeReaders();
 }

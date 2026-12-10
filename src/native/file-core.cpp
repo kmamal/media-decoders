@@ -71,14 +71,12 @@ FileCore::close ()
 	std::vector<bool> owned;
 	for (const FeedRef &feed : feeds) { owned.push_back(feed->clearWriter(this)); }
 	if (_source.source) { _source.source->close(); }
-	std::vector<bool> wake;
+	std::vector<uint32_t> wake;
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 		for (size_t i = 0; i < writers.size(); i++) { wake.push_back(writers[i]->detach(owned[i])); }
 	}
-	for (size_t i = 0; i < feeds.size(); i++) {
-		if (wake[i]) { feeds[i]->wakeReader(); }
-	}
+	for (size_t i = 0; i < feeds.size(); i++) { feeds[i]->wakeReaders(wake[i]); }
 
 	{
 		std::unique_lock<std::mutex> lock(teardowns_mutex);
@@ -513,6 +511,13 @@ FileCore::_sleep (int full, std::unique_lock<std::mutex> &lock)
 		}
 		deadline = *_stall_since + STALL_REPORT_DELAY;
 	}
+	for (AudioPlayback *audio : _audio) {
+		if (!audio->track().enabled()) { continue; }
+		const double delay = audio->stallDelay();
+		if (delay < 0) { continue; }
+		const auto wake = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(delay + 0.001));
+		if (!deadline || wake < *deadline) { deadline = wake; }
+	}
 
 	lock.unlock();
 	{
@@ -621,14 +626,16 @@ FileCore::_wrap (std::unique_lock<std::mutex> &lock)
 void
 FileCore::_flushReaderNotify (std::unique_lock<std::mutex> &lock)
 {
-	std::vector<FeedRef> feeds;
+	std::vector<std::pair<FeedRef, uint32_t>> feeds;
 	for (TrackSlot &slot : _slots) {
 		FeedLink *writer = slot.track->link();
-		if (writer && writer->takeReaderNotify()) { feeds.push_back(writer->feed()); }
+		if (!writer) { continue; }
+		const uint32_t notify = writer->takeReaderNotify();
+		if (notify) { feeds.emplace_back(writer->feed(), notify); }
 	}
 	if (feeds.empty()) { return; }
 	lock.unlock();
-	for (const FeedRef &feed : feeds) { feed->wakeReader(); }
+	for (const auto &feed : feeds) { feed.first->wakeReaders(feed.second); }
 	lock.lock();
 }
 
@@ -768,7 +775,7 @@ FileCore::_disable (int index, FeedLink *writer, const FeedRef &feed)
 {
 	const bool owned = writer && feed->clearWriter(this);
 
-	bool wake = false;
+	uint32_t wake = 0;
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 		if (_closed) { return; }
@@ -782,7 +789,7 @@ FileCore::_disable (int index, FeedLink *writer, const FeedRef &feed)
 		slot.request.reader = false;
 		_requestChanged();
 	}
-	if (wake) { feed->wakeReader(); }
+	if (wake) { feed->wakeReaders(wake); }
 }
 
 

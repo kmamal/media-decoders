@@ -2,12 +2,15 @@
 #define _MEDIA_DECODERS_VIDEO_OUTPUT_H_
 
 #include "ffmpeg.h"
+#include "feed.h"
 #include <deque>
 #include <vector>
 #include <string>
 
 struct OutFrame {
-	int buffer = -1;
+	OutFrame () { for (int &buffer : buffers) { buffer = -1; } }
+
+	int buffers[FEED_MAX_READERS];
 	int64_t number = 0;
 	double timestamp = 0;
 	double duration = 0;
@@ -57,12 +60,13 @@ const char *transferName (AVColorTransferCharacteristic transfer);
 
 class VideoOutput {
 public:
-	int convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, bool full_range, OutFrame *out);
+	int convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, bool full_range, bool reuse, OutFrame *out);
 	static void fillBlack (const FrameLayout &layout, uint8_t *data, bool full_range);
 
 	Orientation orientation;
 	SwsContext *sws = nullptr;
 	AVFrame *scaled = nullptr;
+	bool scaled_current = false;
 };
 
 #endif // _MEDIA_DECODERS_VIDEO_OUTPUT_H_

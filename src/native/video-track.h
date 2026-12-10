@@ -70,7 +70,7 @@ private:
 	Output _handleFrame (AVFrame *frame, uint64_t flush_id, std::unique_lock<std::mutex> &lock);
 	Output _finishPending (double next_timestamp, bool last, uint64_t flush_id, std::unique_lock<std::mutex> &lock);
 	Output _finishLast (uint64_t flush_id, std::unique_lock<std::mutex> &lock);
-	void _pushReady (int slot, const OutFrame &frame);
+	void _pushReady (const VideoTargets &targets, const OutFrame &frame);
 
 	// Run on the video thread and take the file's mutex themselves, except released.
 	void configured (int error, uint64_t flush_id) override;

@@ -280,6 +280,7 @@ export interface AudioFeedReaderOptions {
 	channels?: number
 	maxChannels?: number
 	buffer?: number
+	primary?: boolean
 }
 
 export interface AudioFeedReadOptions {
@@ -308,6 +309,7 @@ export interface AudioFeedReader extends EventEmitter {
 	readonly ended: boolean
 	readonly error: FeedError | null
 	readonly closed: boolean
+	readonly primary: boolean
 	readInto (channels: Float32Array[], options?: AudioFeedReadIntoOptions): number
 	wait (frames?: number, options?: AudioFeedWaitOptions): Promise<void>
 	close (): void

@@ -53,7 +53,8 @@ protected:
 	bool _claim (Napi::Env env, std::shared_ptr<typename Core::State> feed)
 	{
 		if (_core.claim(std::move(feed))) { return true; }
-		Napi::Error error = Napi::Error::New(env, "the feed already has a reader");
+		const char *message = Core::State::MAX_READERS == 1 ? "the feed already has a reader" : "the feed already has the maximum number of readers";
+		Napi::Error error = Napi::Error::New(env, message);
 		error.Set("code", Napi::String::New(env, "ERR_FEED_BUSY"));
 		error.ThrowAsJavaScriptException();
 		return false;

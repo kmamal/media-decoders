@@ -86,6 +86,7 @@ public:
 	virtual double preroll () const { return 0; }
 	virtual void resumeLoop () = 0;
 	virtual LoopCut cutAtLoop (int64_t *segment) = 0;
+	virtual double stallDelay () const = 0;
 
 protected:
 	~AudioPlayback () = default;

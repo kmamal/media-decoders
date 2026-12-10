@@ -43,6 +43,7 @@ AudioFeedReader::init (Napi::Env env)
 		InstanceMethod<&AudioFeedReader::ready>("ready"),
 		InstanceAccessor<&AudioFeedReader::getChannels>("channels"),
 		InstanceAccessor<&AudioFeedReader::getEnded>("ended"),
+		InstanceAccessor<&AudioFeedReader::getPrimary>("primary"),
 	});
 }
 
@@ -57,9 +58,10 @@ AudioFeedReader::AudioFeedReader (const Napi::CallbackInfo &info)
 	const bool fixed = info[3].ToBoolean();
 	const double buffer = info[4].As<Napi::Number>().DoubleValue();
 	const double frames = std::max(static_cast<double>(AUDIO_FEED_MIN_FRAMES), std::ceil(buffer * rate));
+	const bool preferred = info[6].ToBoolean();
 
 	if (!_claim(env, std::move(feed))) { return; }
-	_core.start(rate, channels, fixed, static_cast<int64_t>(frames), _start(env, info[5], "media-decoders:audio-feed-reader"));
+	_core.start(rate, channels, fixed, static_cast<int64_t>(frames), preferred, _start(env, info[5], "media-decoders:audio-feed-reader"));
 }
 
 AudioFeedReader::~AudioFeedReader ()
@@ -163,4 +165,10 @@ Napi::Value
 AudioFeedReader::getEnded (const Napi::CallbackInfo &info)
 {
 	return Napi::Boolean::New(info.Env(), _core.ended());
+}
+
+Napi::Value
+AudioFeedReader::getPrimary (const Napi::CallbackInfo &info)
+{
+	return Napi::Boolean::New(info.Env(), _core.primary());
 }

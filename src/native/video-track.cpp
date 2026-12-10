@@ -147,7 +147,7 @@ VideoTrack::_nextFromPackets (int64_t pts, double *next)
 void
 VideoTrack::_prune ()
 {
-	if (!_writer.block()) { return; }
+	if (!_writer.hasBlock()) { return; }
 	_ready.erase(
 		std::remove_if(_ready.begin(), _ready.end(), [this] (const OutFrame &frame) { return !_writer.isReady(frame); }),
 		_ready.end());
@@ -168,11 +168,22 @@ bool
 VideoTrack::takeReaderChange (double *time)
 {
 	if (!_writer.readerChanged()) { return false; }
-	double next = _nextTime();
+	_prune();
+	double next = -1;
+	const bool changed = _writer.takeReaderChange([&] () {
+		for (auto it = _ready.rbegin(); it != _ready.rend(); ++it) {
+			if (_writer.takeBack(*it)) { next = it->timestamp; }
+		}
+		if (next < 0) { next = _nextTime(); }
+	});
 	double sampled = 0;
-	if (_writer.readerPosition(_host.currentSegment(), &sampled)) { next = std::max(_host.segmentStart(), sampled); }
-	const bool changed = _writer.takeReaderChange();
-	_ready.clear();
+	bool every = false;
+	if (_writer.readerPosition(_host.currentSegment(), &sampled, &every)) {
+		sampled = std::max(_host.segmentStart(), sampled);
+		next = every ? sampled : std::min(next, sampled);
+	}
+	if (changed) { _ready.clear(); }
+	else { _prune(); }
 	if (!changed || !enabled()) { return false; }
 	*time = next;
 	return true;
@@ -201,10 +212,11 @@ VideoTrack::_finishOutput (Output output, std::unique_lock<std::mutex> &lock)
 	if (output == Output::Stale) { return; }
 	const bool blocked = output == Output::Blocked;
 	_output_blocked = blocked;
-	const FeedRef feed = _writer.takeReaderNotify() ? _writer.feed() : nullptr;
+	const uint32_t notify = _writer.takeReaderNotify();
+	const FeedRef feed = notify ? _writer.feed() : nullptr;
 	const bool wake = blocked || complete() || failed();
 	lock.unlock();
-	if (feed) { feed->wakeReader(); }
+	if (feed) { feed->wakeReaders(notify); }
 	if (wake) { _host.wakeFile(); }
 }
 
@@ -291,12 +303,12 @@ VideoTrack::_handleFrame (AVFrame *frame, uint64_t flush_id, std::unique_lock<st
 
 	if (_first_in_segment) {
 		if (!_has_pending && timestamp > _segment_start + TIME_EPSILON) {
-			const int slot = _writer.acquire();
-			if (slot < 0) { return Output::Blocked; }
-			const VideoFeedBlockRef &block = _writer.block();
-			{
-				std::unique_lock<std::mutex> pixels(block->mutex);
-				if (block->alive) { VideoOutput::fillBlack(block->layout, block->slots[slot].data, _params.full_range); }
+			VideoTargets targets;
+			if (!_writer.acquire(&targets)) { return Output::Blocked; }
+			for (int i = 0; i < targets.count; i++) {
+				const VideoTargets::Target &target = targets.items[i];
+				std::unique_lock<std::mutex> pixels(target.block->mutex);
+				if (target.block->alive) { VideoOutput::fillBlack(target.block->layout, target.block->slots[target.buffer].data, _params.full_range); }
 			}
 			OutFrame black;
 			black.timestamp = _segment_start;
@@ -304,7 +316,7 @@ VideoTrack::_handleFrame (AVFrame *frame, uint64_t flush_id, std::unique_lock<st
 			black.colorspace = _params.colorspace;
 			black.range = _params.range;
 			black.transfer = _params.transfer;
-			_pushReady(slot, black);
+			_pushReady(targets, black);
 		}
 		_first_in_segment = false;
 	}
@@ -353,10 +365,9 @@ VideoTrack::_finishPending (double next_timestamp, bool last, uint64_t flush_id,
 		return Output::Done;
 	}
 
-	const int slot = _writer.acquire();
-	if (slot < 0) { return Output::Blocked; }
+	VideoTargets targets;
+	if (!_writer.acquire(&targets)) { return Output::Blocked; }
 	_has_pending = false;
-	const VideoFeedBlockRef block = _writer.block();
 
 	OutFrame out;
 	out.timestamp = timestamp;
@@ -368,9 +379,14 @@ VideoTrack::_finishPending (double next_timestamp, bool last, uint64_t flush_id,
 	_converting = timestamp;
 	lock.unlock();
 	int error = 0;
-	{
-		std::unique_lock<std::mutex> pixels(block->mutex);
-		if (block->alive) { error = _output.convert(frame, block->layout, block->slots[slot].data, _params.full_range, &out); }
+	bool reuse = false;
+	for (int i = 0; i < targets.count; i++) {
+		const VideoTargets::Target &target = targets.items[i];
+		std::unique_lock<std::mutex> pixels(target.block->mutex);
+		if (!target.block->alive) { continue; }
+		const int result = _output.convert(frame, target.block->layout, target.block->slots[target.buffer].data, _params.full_range, reuse, &out);
+		reuse = result >= 0;
+		if (result < 0) { error = result; }
 	}
 	lock.lock();
 	_converting = -1;
@@ -378,22 +394,21 @@ VideoTrack::_finishPending (double next_timestamp, bool last, uint64_t flush_id,
 
 	const bool stale = !_current(flush_id);
 	const bool superseded = _host.currentSegment() != segment && timestamp + duration <= _segment_start + TIME_EPSILON;
-	if (stale || superseded || _writer.block() != block) {
-		block->slots[slot].state.store(SLOT_FREE, std::memory_order_release);
+	if (stale || superseded) {
+		_writer.abandon(targets);
 		return stale ? Output::Stale : Output::Done;
 	}
 	if (error < 0) { _host.reportError(error, averror(error), false, index); }
-	_pushReady(slot, out);
+	_pushReady(targets, out);
 	return Output::Done;
 }
 
 void
-VideoTrack::_pushReady (int slot, const OutFrame &frame)
+VideoTrack::_pushReady (const VideoTargets &targets, const OutFrame &frame)
 {
 	OutFrame out = frame;
 	out.segment = _host.currentSegment();
-	_writer.publish(slot, out);
-	_ready.push_back(out);
+	if (_writer.publish(targets, out)) { _ready.push_back(out); }
 }
 
 bool
@@ -401,11 +416,8 @@ VideoTrack::canSeekForward (double time, int64_t segment)
 {
 	if (drained() || _last_decoded < 0) { return false; }
 
-	_prune();
+	const double earliest = _nextTime();
 	if (!_ready.empty() && _ready.front().segment != segment) { return false; }
-	double earliest = _last_decoded;
-	if (!_ready.empty()) { earliest = _ready.front().timestamp; }
-	else if (_has_pending) { earliest = _pending.timestamp; }
 	if (time < earliest - TIME_EPSILON) { return false; }
 
 	const double start_time = _host.startTime();
