@@ -83,9 +83,9 @@ VideoFeedWriter::finish ()
 }
 
 bool
-VideoFeedWriter::finishFailed (int code, const std::string &message)
+VideoFeedWriter::finishFailed (const TrackFailure &failure)
 {
-	_writeFailure(code, message);
+	_writeFailure(failure);
 	finish();
 	return true;
 }
@@ -104,7 +104,7 @@ VideoFeedWriter::readerChanged ()
 {
 	if (!_attached) { return false; }
 	for (int i = 0; i < _reader_slots; i++) {
-		if (_readerOpen(i) ? _control->readerEpoch(i) != _slots[i].epoch : _slots[i].block != nullptr) { return true; }
+		if (!_slotUnchanged(i, _slots[i].epoch, _slots[i].block != nullptr)) { return true; }
 	}
 	return false;
 }
@@ -143,7 +143,7 @@ bool
 VideoFeedWriter::_live (int reader) const
 {
 	const Slot &slot = _slots[reader];
-	return slot.block && _readerOpen(reader) && _control->readerEpoch(reader) == slot.epoch;
+	return slot.block && _readerCurrent(reader, slot.epoch);
 }
 
 bool

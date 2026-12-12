@@ -1,65 +1,53 @@
 #ifndef _MEDIA_DECODERS_AUDIO_TRACK_H_
 #define _MEDIA_DECODERS_AUDIO_TRACK_H_
 
+#include "file-lock.h"
 #include "track.h"
-#include "codec.h"
 #include "audio-pipeline.h"
 #include "audio-feed-writer.h"
 #include <vector>
 
-class AudioTrack : public StreamTrack, public AudioPlayback {
+class AudioTrack : public StreamTrack {
 public:
-	AudioTrack (TrackHost &host, int index, AVStream *stream);
-	~AudioTrack () override;
+	AudioTrack (const TrackHost &host, int index, AVStream *stream);
 
 	AudioFeedWriter *writer () { return &_writer; }
+	FeedLink *link () { return &_writer; }
+	FeedLink *attachedLink () { return attachedOnly(_writer); }
 	void setPadded (bool padded) { _padded = padded; }
-	FeedLink *link () override { return &_writer; }
-	void disable () override;
-	void clear (bool keep_ready) override;
-	void restart (double time, bool keep_ready) override;
-	bool complete () override;
-	bool hasRoom () override;
-	StepResult step (std::unique_lock<std::mutex> &lock) override;
-	bool canSeekForward (double time, int64_t segment) override;
-	void seekForward (double time, int64_t segment) override;
+	bool enable (double segment_start, int threads, FileLock &lock);
+	void disable ();
+	void clear (bool keep_ready);
+	void restart (double time, bool keep_ready);
+	void reopen ();
+	void queue (PacketPtr packet) { _queue(*this, std::move(packet)); }
+	bool complete ();
+	bool hasRoom ();
+	StepResult step (FileLock &lock);
+	bool canSeekForward (double time, int64_t segment);
+	void seekForward (double time, int64_t segment);
 
-	double position () override { return _writer.position(_host.segmentStart()); }
-	bool takeReaderChange (double *time) override;
+	double position () { return _writer.position(_timeline.segment_start); }
+	bool takeReaderChange (double *time);
 
-	Track &track () override { return *this; }
-	bool canKeepPlaying () override;
-	double keepPlaying () override;
-	double preroll () const override { return AudioPipeline::preroll(stream); }
-	void resumeLoop () override { _writer.resumeLoop(); }
-	LoopCut cutAtLoop (int64_t *segment) override;
-	double stallDelay () const override { return _writer.stallDelay(); }
+	bool canKeepPlaying ();
+	double keepPlaying ();
+	double preroll () const { return AudioPipeline::preroll(stream); }
+	void resumeLoop () { _writer.resumeLoop(); }
+	LoopCut cutAtLoop (int64_t *segment);
+	double stallDelay () const { return _writer.stallDelay(); }
+
+	AVDiscard skipPacket (const AVPacket &) { return AVDISCARD_DEFAULT; }
+	void packetSent (int64_t, bool) {}
+	Handled handleOutput (const Decoder::Output &output, FileLock &lock);
 
 private:
-	struct Decode {
-		AVPacket *packet = nullptr;
-		bool drain = false;
-		Received received = Received::Error;
-		int receive_error = 0;
-		bool sent = false;
-		int send_error = 0;
-		bool drained = false;
-	};
-
-	int _openCodec (std::unique_lock<std::mutex> &lock) override;
-	void _configure (AVCodecContext *ctx);
-	void _clearDecoder (bool keep_ready);
-	Decode _take ();
-	void _decode (Decode &work);
-	StepResult _commit (const Decode &work);
-	void _handleFrame ();
+	void _clearDecoder ();
+	bool _handleFrame (const AVFrame *frame);
 	int64_t _writePending (int slot);
 
 	static constexpr int SLOTS = AudioFeedWriter::SLOTS;
 
-	Codec _codec;
-	AVFrame *_stash = nullptr;
-	bool _has_stash = false;
 	AudioFeedWriter _writer;
 	AudioPipeline _pipelines[SLOTS];
 	bool _taken[SLOTS] = {};

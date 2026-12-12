@@ -679,3 +679,27 @@ T.test("attach with maxThreads uses at most that many threads", async (t) => {
 		t.ok(parallel > 2, { parallel })
 	}
 })
+
+T.test("attaching audio after a video frame was read does not repeat that frame", async (t) => {
+	t.timeout(10e3)
+	const file = await M.open(fixture('late-video.webm'))
+	const silent = M.createAudioFeed()
+	const silentReader = M.createAudioFeedReader(silent, { sampleRate: 48000 })
+	file.attachSilentFeed(silent)
+	const feed = M.createVideoFeed()
+	const reader = M.createVideoFeedReader(feed, GRAY)
+	file.tracks.find((x) => x.type === 'video').attachFeed(feed)
+	const first = await reader.read()
+	const seen = [ { timestamp: first.timestamp, segment: first.segment } ]
+	reader.release(first)
+	file.tracks.find((x) => x.type === 'audio').attachFeed(M.createAudioFeed())
+	const frames = await readNext(reader, 5)
+	for (const frame of frames) {
+		const last = seen.at(-1)
+		if (frame.segment === last.segment) { t.ok(frame.timestamp > last.timestamp, { frame, last }) }
+		seen.push(frame)
+	}
+	silentReader.close()
+	reader.close()
+	file.close()
+})

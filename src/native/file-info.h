@@ -2,8 +2,6 @@
 #define _MEDIA_DECODERS_FILE_INFO_H_
 
 #include "ffmpeg.h"
-#include "track.h"
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,6 +40,6 @@ struct FileInfo {
 	int best_audio = -1;
 };
 
-FileInfo readFileInfo (AVFormatContext *format, const std::vector<std::unique_ptr<StreamTrack>> &tracks, double start_time, double duration);
+FileInfo readFileInfo (AVFormatContext *format, double start_time, double duration);
 
 #endif // _MEDIA_DECODERS_FILE_INFO_H_

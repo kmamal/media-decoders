@@ -2,14 +2,14 @@ import M from '../../src/javascript/index.js'
 import { fixture, sleep } from './common.mjs'
 
 export const readFeed = async (reader, options = {}) => {
-	const { limit = Infinity, block = 128, rate = 1, onBlock } = options
+	const { limit = Infinity, block = 128, rate = 1, preservesPitch = false, onBlock } = options
 	const channels = [ new Float32Array(block), new Float32Array(block) ]
 	const chunks = []
 	let length = 0
 	while (length < limit) {
 		const size = Math.min(block, limit - length)
-		await reader.wait(size, { rate })
-		const count = reader.readInto(channels.map((channel) => channel.subarray(0, size)), { rate })
+		await reader.wait(size, { rate, preservesPitch })
+		const count = reader.readInto(channels.map((channel) => channel.subarray(0, size)), { rate, preservesPitch })
 		if (count > 0) {
 			chunks.push(channels[0].slice(0, count))
 			length += count

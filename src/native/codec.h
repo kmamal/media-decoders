@@ -2,7 +2,6 @@
 #define _MEDIA_DECODERS_CODEC_H_
 
 #include "ffmpeg.h"
-#include <functional>
 
 enum class Received {
 	Frame,
@@ -16,13 +15,12 @@ public:
 	Codec () = default;
 	Codec (const Codec &) = delete;
 	Codec &operator= (const Codec &) = delete;
-	~Codec () { close(); }
 
-	int open (const AVCodecParameters *params, AVRational time_base, int threads, const std::function<void (AVCodecContext *)> &configure);
+	int open (const AVCodecParameters *params, AVRational time_base, int threads);
 	void close ();
-	AVCodecContext *release ();
+	CodecContextPtr release () { return std::move(_ctx); }
 	bool opened () const { return _ctx != nullptr; }
-	AVCodecContext *context () const { return _ctx; }
+	AVCodecContext *context () const { return _ctx.get(); }
 
 	int send (const AVPacket *packet);
 	int drain () { return send(nullptr); }
@@ -30,7 +28,7 @@ public:
 	void flush ();
 
 private:
-	AVCodecContext *_ctx = nullptr;
+	CodecContextPtr _ctx;
 };
 
 #endif // _MEDIA_DECODERS_CODEC_H_

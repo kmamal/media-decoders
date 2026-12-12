@@ -2,6 +2,7 @@
 #define _MEDIA_DECODERS_FEED_H_
 
 // Kept free of napi.h, along with everything that includes it, so that tests/native/feed-test.cpp can link the feed code without Node.
+#include "feed-limits.h"
 #include <atomic>
 #include <string>
 #include <cstdint>
@@ -11,7 +12,6 @@
 #include <thread>
 
 static constexpr int FEED_MESSAGE_SIZE = 128;
-static constexpr int FEED_MAX_READERS = 8;
 
 template <typename F>
 inline void
@@ -60,6 +60,7 @@ struct FeedControl {
 	std::atomic<int32_t> attached;
 	std::atomic<int64_t> generation;
 	std::atomic<int32_t> error_code;
+	std::atomic<int32_t> error_track;
 	std::atomic<char> error_message[FEED_MESSAGE_SIZE];
 
 	std::atomic<int64_t> requested;
@@ -97,8 +98,8 @@ struct FeedControl {
 		return value;
 	}
 
-	void writeError (int code, const std::string &message);
-	int readError (std::string *message) const;
+	void writeError (int code, int track, const std::string &message);
+	int readError (std::string *message, int *track) const;
 };
 
 enum class FeedKind {

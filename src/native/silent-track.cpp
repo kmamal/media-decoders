@@ -3,7 +3,7 @@
 
 
 bool
-SilentTrack::enable (double, int, std::unique_lock<std::mutex> &)
+SilentTrack::enable (double, int, FileLock &)
 {
 	_enabled = true;
 	return true;
@@ -14,7 +14,8 @@ SilentTrack::complete ()
 {
 	if (_writer.silencePending()) { return false; }
 	for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-		if (_writer.live(s) && _writer.silenceRemaining(s) > 0) { return false; }
+		const RingWriter &ring = _writer.ring(s);
+		if (ring.live() && ring.silenceRemaining() > 0) { return false; }
 	}
 	return true;
 }
@@ -25,19 +26,21 @@ SilentTrack::hasRoom ()
 	if (!_writer.active()) { return false; }
 	_writer.trackProgress();
 	for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-		if (!_writer.live(s)) { continue; }
-		const int64_t remaining = _writer.silenceRemaining(s);
-		if (_writer.freeFrames(s) >= std::min<int64_t>(remaining, _writer.capacity(s) / 4)) { return true; }
+		const RingWriter &ring = _writer.ring(s);
+		if (!ring.live()) { continue; }
+		const int64_t remaining = ring.silenceRemaining();
+		if (ring.freeFrames() >= std::min<int64_t>(remaining, ring.capacity() / 4)) { return true; }
 	}
 	return false;
 }
 
 StepResult
-SilentTrack::step (std::unique_lock<std::mutex> &)
+SilentTrack::step (FileLock &)
 {
 	int64_t written = 0;
 	for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-		if (_writer.live(s)) { written += _writer.writeSilence(s); }
+		RingWriter &ring = _writer.ring(s);
+		if (ring.live()) { written += ring.writeSilence(); }
 	}
 	return written > 0 ? StepResult::Progress : StepResult::Blocked;
 }
@@ -45,7 +48,14 @@ SilentTrack::step (std::unique_lock<std::mutex> &)
 bool
 SilentTrack::takeReaderChange (double *time)
 {
-	const bool seek = _writer.takeReaderChange(_host.segmentStart(), time);
+	const bool seek = _writer.takeReaderChange(_timeline.segment_start, time);
 	_writer.takeAdded();
 	return seek;
+}
+
+TrackState
+SilentTrack::state () const
+{
+	if (_host.file.failed()) { return TrackState::Failed; }
+	return _writer.finished() ? TrackState::Ended : TrackState::Decoding;
 }

@@ -1,27 +1,23 @@
-const { feedView, createAudioFeed, readerClosedError, readSignal, checkSampleRate, readChannelOptions, checkChannelArrays, AudioFeedReader } = require('./feed')
+const { readerClosedError } = require('./common')
+const { readSignal, checkInteger, checkSampleRate, checkChannelArrays } = require('./options')
+const { createAudioFeed } = require('./feeds')
+const { AudioFeedReader } = require('./audio-feed-reader')
 const { TrackReader } = require('./track-reader')
-const { checkOptions, checkInteger } = require('./common')
 
 const CHUNK_FRAMES = 16384
 const BUFFER_FRAMES = 4 * CHUNK_FRAMES
 
 
 class AudioReader extends TrackReader {
-	constructor (file, track, options = {}, buffer = BUFFER_FRAMES) {
-		checkOptions(options)
-		super(file, track)
-		const { channels, maxChannels, sampleRate = track.sampleRate } = options
+	constructor (session, track, { sampleRate = track.sampleRate, fixed, count, buffer = BUFFER_FRAMES }) {
+		super(session, track)
 		checkSampleRate(sampleRate)
-		const mix = readChannelOptions(channels, maxChannels)
 		this.sampleRate = sampleRate
-		this.channels = mix.fixed ? channels : Math.min(Math.max(1, track.channels), mix.count)
-		const feedOptions = mix.fixed
-			? { sampleRate, channels, buffer: buffer / sampleRate }
-			: { sampleRate, maxChannels: this.channels, buffer: buffer / sampleRate }
+		this.channels = fixed ? count : Math.min(Math.max(1, track.channels), count)
 		const feed = createAudioFeed()
 		try {
-			file._native.attach(track.index, feedView(feed))
-			this._feedReader = new AudioFeedReader(feed, feedOptions)
+			session.attach(track, feed)
+			this._feedReader = new AudioFeedReader(feed, { sampleRate, fixed, count: this.channels, buffer: buffer / sampleRate, primary: false }, this._makeError)
 		}
 		finally {
 			feed.destroy()
@@ -66,11 +62,12 @@ class AudioReader extends TrackReader {
 	}
 
 	async _read (frames, out, interleaved, signal) {
+		const feedReader = this._feedReader
 		for (;;) {
 			signal?.throwIfAborted()
 			if (this.closed) { throw readerClosedError() }
-			if (this._feedReader._seeking) {
-				await this._feedReader._waitUntil(() => !this._feedReader._seeking, signal)
+			if (feedReader._seeking) {
+				await feedReader._waitSeeked(signal)
 				continue
 			}
 			if (this.ended) {
@@ -86,9 +83,9 @@ class AudioReader extends TrackReader {
 			let segment = -1
 			while (filled < frames) {
 				const wanted = Math.min(frames - filled, CHUNK_FRAMES)
-				await this._feedReader.wait(wanted, { signal })
+				await feedReader._waitFrames(wanted, 1, signal)
 				if (this.closed) { throw readerClosedError() }
-				const raw = this._feedReader._readBlock(this._view(block, filled, interleaved), this.channels, entry)
+				const raw = feedReader._readBlock(this._view(block, filled, interleaved), this.channels, entry)
 				if (filled === 0) {
 					entry = raw.entry
 					timestamp = raw.timestamp

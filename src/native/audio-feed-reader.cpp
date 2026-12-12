@@ -102,12 +102,13 @@ AudioFeedReader::read (const Napi::CallbackInfo &info)
 	Napi::Array planes = info[0].As<Napi::Array>();
 	const double rate = info[1].As<Napi::Number>().DoubleValue();
 	const double gain = info[2].As<Napi::Number>().DoubleValue();
+	const bool preserve_pitch = info[3].ToBoolean();
 
 	std::vector<float *> out;
 	size_t frames = 0;
 	const uint32_t plane_count = collectPlanes(planes, static_cast<uint32_t>(_core.outputChannels()), &out, &frames);
 
-	const size_t written = _core.read(out.data(), plane_count, frames, rate, gain);
+	const size_t written = _core.read(out.data(), plane_count, frames, rate, gain, preserve_pitch);
 	return Napi::Number::New(env, static_cast<double>(written));
 }
 
@@ -152,7 +153,7 @@ AudioFeedReader::ready (const Napi::CallbackInfo &info)
 	Napi::Env env = info.Env();
 	const double frames = std::max(1.0, info[0].As<Napi::Number>().DoubleValue());
 	const double rate = info[1].As<Napi::Number>().DoubleValue();
-	return Napi::Boolean::New(env, _core.ready(frames, rate));
+	return Napi::Boolean::New(env, _core.ready(frames, rate, info[2].ToBoolean()));
 }
 
 Napi::Value

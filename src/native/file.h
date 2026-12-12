@@ -2,10 +2,13 @@
 #define _MEDIA_DECODERS_FILE_H_
 
 #include <napi.h>
+#include "closeable-wrap.h"
 #include "file-core.h"
 #include <memory>
 
-class File : public Napi::ObjectWrap<File> {
+class File : public CloseableWrap<File> {
+	friend class CloseableWrap<File>;
+
 public:
 	static Napi::Function init (Napi::Env env);
 	static void closeAll (Napi::Env env);
@@ -31,7 +34,6 @@ private:
 
 	void _close ();
 
-	Napi::Env _env;
 	Napi::ThreadSafeFunction _tsfn;
 	std::shared_ptr<FileCore> _core;
 	bool _closed = false;

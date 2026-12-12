@@ -2,44 +2,34 @@
 #include "time-epsilon.h"
 
 
-StreamTrack::StreamTrack (TrackHost &host, int index, AVStream *stream)
-	: Track(host)
-	, index(index)
+StreamTrack::StreamTrack (const TrackHost &host, int index, AVStream *stream)
+	: index(index)
 	, stream(stream)
 	, type(stream->codecpar->codec_type)
+	, _host(host)
+	, _timeline(host.file.timeline())
 {
 	// Tracks that nothing reads are discarded at the demuxer.
 	stream->discard = AVDISCARD_ALL;
 }
 
-StreamTrack::~StreamTrack ()
-{
-	for (AVPacket *packet : _packets) { av_packet_free(&packet); }
-}
-
-FeedLink *
-Track::attachedLink ()
-{
-	FeedLink *writer = link();
-	return writer && writer->attached() ? writer : nullptr;
-}
-
-bool
-StreamTrack::enable (double segment_start, int threads, std::unique_lock<std::mutex> &lock)
+void
+StreamTrack::_begin (double segment_start, int threads)
 {
 	_threads = threads;
 	_packets_sent = 0;
 	_segment_start = segment_start;
 	_failure = TrackFailure();
+}
 
-	const int error = _openCodec(lock);
+bool
+StreamTrack::_started (int error)
+{
 	if (error < 0) {
 		fail(error, averror(error));
 		return false;
 	}
-
 	_enabled = true;
-	_opened();
 	stream->discard = AVDISCARD_DEFAULT;
 	_state = TrackState::Decoding;
 	_first_in_segment = true;
@@ -47,71 +37,56 @@ StreamTrack::enable (double segment_start, int threads, std::unique_lock<std::mu
 }
 
 void
-StreamTrack::disable ()
+StreamTrack::_stop ()
 {
-	clear(false);
 	_enabled = false;
+	if (_decoder) { _decoder->close(); }
 	stream->discard = AVDISCARD_ALL;
 	_state = TrackState::Idle;
 	_packets_sent = 0;
 }
 
 void
-StreamTrack::clear (bool)
+StreamTrack::_clearStream ()
 {
-	for (AVPacket *packet : _packets) { av_packet_free(&packet); }
 	_packets.clear();
 	_queued_bytes = 0;
 	if (_state == TrackState::Flushing || _state == TrackState::Drained || _state == TrackState::Ended) { _state = TrackState::Decoding; }
 	_first_in_segment = true;
+	if (_decoder) { _decoder->reset(); }
 }
 
 void
-StreamTrack::restart (double time, bool keep_ready)
+StreamTrack::_markCut ()
 {
-	clear(keep_ready);
-	_segment_start = time;
-}
-
-void
-StreamTrack::queue (AVPacket *packet)
-{
-	_queued_bytes += packet->size;
-	_packets.push_back(packet);
-}
-
-void
-StreamTrack::_cut ()
-{
-	clear(true);
 	if (_state != TrackState::Failed) { _state = TrackState::Ended; }
 }
 
 void
 StreamTrack::finish ()
 {
-	_state = _host.fileFailed() ? TrackState::Failed : TrackState::Ended;
+	_state = _host.file.failed() ? TrackState::Failed : TrackState::Ended;
 }
 
-void
-StreamTrack::reopen ()
+bool
+StreamTrack::_reopenStream ()
 {
-	if (_state != TrackState::Ended) { return; }
+	if (_state != TrackState::Ended) { return false; }
 	_state = TrackState::Drained;
-	if (FeedLink *writer = attachedLink()) { writer->reopen(); }
+	return true;
 }
 
 void
 StreamTrack::fail (int code, const std::string &message)
 {
 	_state = TrackState::Failed;
-	_failure = { code, message };
-	_host.reportError(code, message, true, index);
+	_failure = { code, message, index };
+	_host.events.reportError(code, message, true, index);
 }
 
 void
 StreamTrack::_setDrained ()
 {
 	_state = TrackState::Drained;
-	if (_packets_sent == 0 && _segment_start <= TIME_EPSILON && !_host.fileFailed()) { fail(AVERROR_INVALIDDATA, "the track has no data"); }
+	if (_packets_sent == 0 && _segment_start <= TIME_EPSILON && !_host.file.failed()) { fail(AVERROR_INVALIDDATA, "the track has no data"); }
 }

@@ -1,5 +1,6 @@
-const { bindings, codedError, checkOptions, checkInteger } = require('./common')
-const { Emitter } = require('./events')
+const { bindings, codedError } = require('./common')
+const { checkOptions, checkInteger } = require('./options')
+const { Closable } = require('./closable')
 
 const closedError = () => codedError('ERR_SOURCE_CLOSED', "the byte source is closed")
 
@@ -12,7 +13,7 @@ const checkLimit = (value, name) => {
 }
 
 
-class ByteSource extends Emitter {
+class ByteSource extends Closable {
 	constructor (options = {}) {
 		checkOptions(options)
 		const { size, window } = options
@@ -25,17 +26,13 @@ class ByteSource extends Emitter {
 			checkLimit(behind, 'window.behind')
 			limits = Object.freeze({ ahead, behind })
 		}
-		super([ 'request', 'drain', 'close' ])
+		super([ 'request', 'drain' ], closedError)
 
 		this._drainWaiters = []
 		const ref = new WeakRef(this)
 		this._native = new bindings.ByteSource({ size, window: limits }, () => { ref.deref()?._onNotify() })
 		this.window = limits
-		this._closed = false
-		this._closeCalled = false
 	}
-
-	get closed () { return this._closed }
 
 	_onNotify () {
 		if (this.closed) { return }
@@ -101,21 +98,11 @@ class ByteSource extends Emitter {
 		return this._native.bufferedRanges()
 	}
 
-	close () {
-		if (this._closeCalled) { throw closedError() }
-		this._closeCalled = true
-		this._close()
-	}
-
-	_close () {
-		if (this.closed) { return }
-		this._closed = true
+	_onClose () {
 		this._native.close()
 		const waiters = this._drainWaiters
 		this._drainWaiters = []
 		for (const { reject } of waiters) { reject(closedError()) }
-		this._retire(closedError)
-		this._tryEmit('close', { type: 'close' })
 	}
 }
 

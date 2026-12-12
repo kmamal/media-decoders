@@ -11,6 +11,12 @@ enum class LoopCut {
 	Cut,
 };
 
+struct TrackFailure {
+	int code = 0;
+	std::string message;
+	int track = -1;
+};
+
 // Every method is called with the file's mutex held.
 class FeedLink {
 public:
@@ -26,7 +32,7 @@ public:
 	virtual void reset (double time, int64_t segment, bool drop, double duration) = 0;
 	virtual void reopen () = 0;
 	virtual void finish () = 0;
-	virtual bool finishFailed (int code, const std::string &message) = 0;
+	virtual bool finishFailed (const TrackFailure &failure) = 0;
 
 	void request (int64_t serial, int64_t seek_serial);
 	void applied (int64_t serial);
@@ -44,15 +50,18 @@ protected:
 			_control->generation.store(_generation, std::memory_order_relaxed);
 			_control->attached.store(1, std::memory_order_relaxed);
 			_control->error_code.store(0, std::memory_order_relaxed);
+			_control->error_track.store(-1, std::memory_order_relaxed);
 			_control->error_message[0].store(0, std::memory_order_relaxed);
 			fields();
 		});
 	}
 
 	bool _readerOpen (int slot) const;
+	bool _readerCurrent (int slot, uint64_t epoch) const { return _readerOpen(slot) && _control->readerEpoch(slot) == epoch; }
+	bool _slotUnchanged (int slot, uint64_t epoch, bool held) const { return _readerOpen(slot) ? _control->readerEpoch(slot) == epoch : !held; }
 	void _wakeReader (int slot);
 	void _wakeReaders ();
-	void _writeFailure (int code, const std::string &message);
+	void _writeFailure (const TrackFailure &failure);
 
 	FeedControl *_control = nullptr;
 	int _reader_slots = 0;

@@ -1022,6 +1022,7 @@ Emitted when the reader is [closed](#audiofeedreaderclose).
 - `options: <object>`
   - `rate: <number>` How many frames of the feed each frame of the block takes up, which plays the sound faster or slower. Must be a positive number. Default: `1`
   - `gain: <number>` A factor that every sample is multiplied by, such as a player's volume. Must be a finite number. Default: `1`
+  - `preservesPitch: <boolean>` Whether a `rate` other than `1` keeps the pitch of the sound. Default: `false`
 - Returns: `<number>` How many frames came from the file.
 
 Fills as many frames as the shortest of the arrays holds.
@@ -1032,9 +1033,13 @@ A block runs on across a loop, so a looping file plays without gaps.
 After a seek, the next block starts at the seek's target, and a block that was being read as the seek happened can end with sound from before the seek.
 A block has one channel count, so where the sound changes its number of channels, the block stops short and the rest of it is silence.
 The next block starts with the new channel count.
-A `rate` other than `1` changes the pitch along with the speed.
+Without `preservesPitch`, a `rate` other than `1` changes the pitch along with the speed.
 It is applied by linear interpolation between the feed's samples, without an anti-aliasing filter, so above `1` the frequencies above half the reader's sample rate divided by `rate` fold back down as aliasing.
 With a `rate` other than `1`, a loop restarts on its first sample, so it drifts by less than one sample at each loop.
+With `preservesPitch`, a `rate` other than `1` time-stretches the sound with WSOLA instead: it plays overlapping 40ms pieces of the feed, each one shifted by up to 7.5ms to line up with the one before it, and spaces them out by `rate` in the feed.
+The reader holds about 50ms of the feed for this, so the [position](#decodersgetaudiopositionfeed-lagframes) and [`ended`](#audiofeedreaderended) follow the sound that has been returned rather than what was taken from the feed.
+When the feed starves, or a block stops short at the sound's end or a change in its number of channels, the sound that the reader holds plays out at its own speed before the block stops.
+When a read turns `preservesPitch` off or sets `rate` back to `1`, the reader first plays out what it holds at its own speed, so a seek or a change of speed can take about 50ms to be heard.
 When `gain` differs from the previous read's, it ramps linearly across the block from the old value to the new one, so that a change of volume doesn't click.
 
 ### audioFeedReader.wait([frames[, options]])
@@ -1042,8 +1047,9 @@ When `gain` differs from the previous read's, it ramps linearly across the block
 - `frames: <number>` The number of frames that the next read needs. Default: `128`
 - `options: <object>`
   - `rate: <number>` The `rate` that the next read will use. Must be a positive number. Default: `1`
+  - `preservesPitch: <boolean>` The `preservesPitch` that the next read will use. Default: `false`
   - `signal: <AbortSignal>` Aborts the wait. Default: none
-- Returns: `<Promise>` Resolves when the next `readInto()` at that `rate` can fill `frames` frames from the file.
+- Returns: `<Promise>` Resolves when the next `readInto()` with those options can fill `frames` frames from the file.
 
 A reader that isn't tied to real time, such as an offline render, awaits `wait()` before each `readInto()`, so that it never mistakes a starved feed for silence.
 The promise also resolves when the sound reaches its end or a change in its number of channels, except for an end that a pending [seek](#fileseektime) or [loop](#fileloop) is about to replace, and when the feed has no file attached.

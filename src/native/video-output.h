@@ -60,13 +60,19 @@ const char *transferName (AVColorTransferCharacteristic transfer);
 
 class VideoOutput {
 public:
+	void setOrientation (const Orientation &orientation) { _orientation = orientation; }
+	const Orientation &orientation () const { return _orientation; }
+
+	void configure (int threads);
+	void reset ();
 	int convert (AVFrame *frame, const FrameLayout &layout, uint8_t *data, bool full_range, bool reuse, OutFrame *out);
 	static void fillBlack (const FrameLayout &layout, uint8_t *data, bool full_range);
 
-	Orientation orientation;
-	SwsContext *sws = nullptr;
-	AVFrame *scaled = nullptr;
-	bool scaled_current = false;
+private:
+	Orientation _orientation;
+	SwsPtr _sws;
+	FramePtr _scaled;
+	bool _scaled_current = false;
 };
 
 #endif // _MEDIA_DECODERS_VIDEO_OUTPUT_H_

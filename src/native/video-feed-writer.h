@@ -24,7 +24,7 @@ public:
 	void reset (double time, int64_t segment, bool drop, double duration) override;
 	void reopen () override;
 	void finish () override;
-	bool finishFailed (int code, const std::string &message) override;
+	bool finishFailed (const TrackFailure &failure) override;
 
 	bool hasBlock () const;
 	bool readerChanged ();

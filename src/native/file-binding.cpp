@@ -3,11 +3,8 @@
 #include "audio-feed-reader.h"
 #include "video-feed-reader.h"
 #include "feed-binding.h"
-#include "env-registry.h"
 #include <algorithm>
 
-
-static EnvRegistry<File> all_files;
 
 static const char *
 _typeName (AVMediaType type)
@@ -44,13 +41,12 @@ File::init (Napi::Env env)
 void
 File::closeAll (Napi::Env env)
 {
-	for (File *file : all_files.take(env)) { file->_close(); }
+	CloseableWrap<File>::closeAll(env);
 	FileCore::waitForTeardowns();
 }
 
 File::File (const Napi::CallbackInfo &info)
-	: Napi::ObjectWrap<File>(info)
-	, _env(info.Env())
+	: CloseableWrap<File>(info)
 {
 	Napi::Env env = info.Env();
 
@@ -60,8 +56,6 @@ File::File (const Napi::CallbackInfo &info)
 	_tsfn = Napi::ThreadSafeFunction::New(env, info[1].As<Napi::Function>(), "media-decoders:file", 0, 1);
 	_tsfn.Unref(env);
 
-	all_files.add(env, this);
-
 	Napi::ThreadSafeFunction tsfn = _tsfn;
 	_core = FileCore::create(std::move(source), max_queued_bytes, [tsfn] () { tsfn.NonBlockingCall(); });
 }
@@ -69,7 +63,6 @@ File::File (const Napi::CallbackInfo &info)
 File::~File ()
 {
 	_close();
-	all_files.remove(_env, this);
 }
 
 void

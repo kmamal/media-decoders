@@ -50,10 +50,10 @@ public:
 
 	bool seeking () const { return _open && _header->control.seeking(); }
 
-	int error (std::string *message) const
+	int error (std::string *message, int *track) const
 	{
 		if (!_open) { return 0; }
-		return _header->control.readError(message);
+		return _header->control.readError(message, track);
 	}
 
 protected:

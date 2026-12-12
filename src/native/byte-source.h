@@ -2,13 +2,15 @@
 #define _MEDIA_DECODERS_BYTE_SOURCE_H_
 
 #include <napi.h>
+#include "closeable-wrap.h"
 #include "media-input.h"
 #include <memory>
 
-class ByteSource : public Napi::ObjectWrap<ByteSource> {
+class ByteSource : public CloseableWrap<ByteSource> {
+	friend class CloseableWrap<ByteSource>;
+
 public:
 	static Napi::Function init (Napi::Env env);
-	static void closeAll (Napi::Env env);
 
 	ByteSource (const Napi::CallbackInfo &info);
 	~ByteSource ();
@@ -16,7 +18,7 @@ public:
 	std::shared_ptr<ByteSourceState> state;
 
 private:
-	Napi::Env _env;
+	void _close () { state->close(); }
 
 	Napi::Value push (const Napi::CallbackInfo &info);
 	Napi::Value end (const Napi::CallbackInfo &info);

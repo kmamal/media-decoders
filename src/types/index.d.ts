@@ -152,6 +152,7 @@ export type ErrorCode =
 	| 'ERR_FOREIGN_FEED'
 	| 'ERR_FILE_CLOSED'
 	| 'ERR_READER_CLOSED'
+	| 'ERR_FRAME_RELEASED'
 	| 'ERR_SOURCE_CLOSED'
 	| 'ERR_WRITER_ENDED'
 
@@ -286,6 +287,7 @@ export interface AudioFeedReaderOptions {
 
 export interface AudioFeedReadOptions {
 	rate?: number
+	preservesPitch?: boolean
 }
 
 export interface AudioFeedReadIntoOptions extends AudioFeedReadOptions {

@@ -59,7 +59,7 @@ AudioPipeline::resume ()
 bool
 AudioPipeline::push (const AVFrame *frame, int out_rate, int out_channels)
 {
-	if (_resampler.swr && !_resampler.matches(frame)) {
+	if (_resampler.configured() && !_resampler.matches(frame)) {
 		if (!_flushed) {
 			const int error = flush();
 			if (error < 0) { _report(error); }
@@ -68,7 +68,7 @@ AudioPipeline::push (const AVFrame *frame, int out_rate, int out_channels)
 		_resampler.reset();
 		_channels = 0;
 	}
-	if (!_resampler.swr) {
+	if (!_resampler.configured()) {
 		const int error = _setup(frame, out_rate, out_channels);
 		if (error < 0) {
 			_report(error);
@@ -81,7 +81,7 @@ AudioPipeline::push (const AVFrame *frame, int out_rate, int out_channels)
 	_decoded_end = part.time + part.count / in_rate;
 	if (part.count > 0) {
 		const int silence = AudioTrim::silenceBefore(part.time, _next_time, _first, frame->sample_rate);
-		if (silence > 0) { swr_inject_silence(_resampler.swr, silence); }
+		if (silence > 0) { _resampler.injectSilence(silence); }
 		_first = false;
 
 		std::vector<const uint8_t *> planes = AudioTrim::planes(frame, part.skip);
@@ -107,7 +107,7 @@ AudioPipeline::_setup (const AVFrame *frame, int out_rate, int out_channels)
 int
 AudioPipeline::_convert (const uint8_t **input, int count)
 {
-	const int capacity = swr_get_out_samples(_resampler.swr, count);
+	const int capacity = _resampler.outSamples(count);
 	if (capacity <= 0) { return capacity; }
 	const int64_t end = _offset + _count;
 	std::vector<uint8_t *> out(static_cast<size_t>(_channels));
@@ -116,7 +116,7 @@ AudioPipeline::_convert (const uint8_t **input, int count)
 		if (plane.size() < static_cast<size_t>(end + capacity)) { plane.resize(static_cast<size_t>(end + capacity)); }
 		out[c] = reinterpret_cast<uint8_t *>(plane.data() + end);
 	}
-	const int produced = swr_convert(_resampler.swr, out.data(), capacity, input, count);
+	const int produced = _resampler.convert(out.data(), capacity, input, count);
 	if (produced > 0) { _count += produced; }
 	return produced;
 }
@@ -125,7 +125,7 @@ int
 AudioPipeline::flush ()
 {
 	_flushed = true;
-	if (!_resampler.swr) { return 0; }
+	if (!_resampler.configured()) { return 0; }
 	for (;;) {
 		const int produced = _convert(nullptr, 0);
 		if (produced <= 0) { return produced; }

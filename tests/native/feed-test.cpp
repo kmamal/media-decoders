@@ -94,7 +94,7 @@ testFeedError ()
 	std::thread writer([&] () {
 		for (int i = 1; i <= rounds; i++) {
 			const size_t length = static_cast<size_t>(i % 200) + 1;
-			control.writeError(i, std::string(length, static_cast<char>('a' + i % 26)));
+			control.writeError(i, i, std::string(length, static_cast<char>('a' + i % 26)));
 		}
 		done.store(true);
 	});
@@ -103,8 +103,10 @@ testFeedError ()
 		int last = 0;
 		while (!done.load()) {
 			std::string message;
-			const int code = control.readError(&message);
+			int track = -1;
+			const int code = control.readError(&message, &track);
 			CHECK(code >= last);
+			CHECK(track == code || code == 0);
 			last = code;
 			if (code == 0) {
 				CHECK(message.empty());
@@ -131,9 +133,9 @@ struct AudioRig {
 		writer.attach(feed, 1, false, 0, 0, 0);
 		double time = 0;
 		writer.takeReaderChange(0, &time);
-		CHECK(writer.rate(0) == RATE);
-		CHECK(writer.capacity(0) == capacity);
-		writer.setChannels(0, 2, 0);
+		CHECK(writer.ring(0).rate() == RATE);
+		CHECK(writer.ring(0).capacity() == capacity);
+		writer.ring(0).setChannels(2, 0);
 	}
 
 	~AudioRig ()
@@ -153,7 +155,7 @@ struct AudioRig {
 			right[static_cast<size_t>(i)] = -(base + static_cast<float>(i));
 		}
 		const float *planes[2] = { left.data(), right.data() };
-		return writer.write(0, planes, count);
+		return writer.ring(0).write(planes, count);
 	}
 
 	// Stands in for the file's mutex, which the writer side always holds.
@@ -405,7 +407,7 @@ testAudioReaders ()
 			if (added && !writer.finished()) {
 				for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
 					if (added & (1u << s)) {
-						writer.padUntil(s, static_cast<double>(written) / RATE);
+						writer.ring(s).padUntil(static_cast<double>(written) / RATE);
 						joins.fetch_add(1);
 					}
 				}
@@ -414,11 +416,11 @@ testAudioReaders ()
 			int64_t count = std::min<int64_t>(static_cast<int64_t>(rng() % 700) + 1, total - written);
 			bool any = false;
 			for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-				if (!writer.live(s)) { continue; }
-				writer.setChannels(s, 2, segment);
-				if (writer.padRemaining(s) > 0) { writer.writePad(s); }
-				if (writer.padRemaining(s) > 0) { padding = true; }
-				count = std::min(count, writer.freeFrames(s));
+				if (!writer.ring(s).live()) { continue; }
+				writer.ring(s).setChannels(2, segment);
+				if (writer.ring(s).padRemaining() > 0) { writer.ring(s).writePad(); }
+				if (writer.ring(s).padRemaining() > 0) { padding = true; }
+				count = std::min(count, writer.ring(s).freeFrames());
 				any = true;
 			}
 			if (any && !padding && count > 0) {
@@ -428,7 +430,7 @@ testAudioReaders ()
 				}
 				const float *planes[2] = { left.data(), right.data() };
 				for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-					if (writer.live(s)) { CHECK(writer.write(s, planes, count) == count); }
+					if (writer.ring(s).live()) { CHECK(writer.ring(s).write(planes, count) == count); }
 				}
 				written += count;
 			}
@@ -610,10 +612,10 @@ testAudioOverrun ()
 			writer.trackProgress();
 			int64_t count = std::min<int64_t>(static_cast<int64_t>(rng() % 700) + 1, total - written);
 			for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-				if (!writer.live(s)) { continue; }
-				writer.setChannels(s, 2, 0);
-				if (writer.freeFrames(s) < writer.capacity(s) / 4) { writer.overrun(s, count); }
-				count = std::min(count, writer.freeFrames(s));
+				if (!writer.ring(s).live()) { continue; }
+				writer.ring(s).setChannels(2, 0);
+				if (writer.ring(s).freeFrames() < writer.ring(s).capacity() / 4) { writer.ring(s).overrun(count); }
+				count = std::min(count, writer.ring(s).freeFrames());
 			}
 			if (count > 0) {
 				for (int64_t i = 0; i < count; i++) {
@@ -622,7 +624,7 @@ testAudioOverrun ()
 				}
 				const float *planes[2] = { left.data(), right.data() };
 				for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-					if (writer.live(s)) { CHECK(writer.write(s, planes, count) == count); }
+					if (writer.ring(s).live()) { CHECK(writer.ring(s).write(planes, count) == count); }
 				}
 				written += count;
 			}

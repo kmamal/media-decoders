@@ -133,27 +133,31 @@ FeedState::wakeReaders (uint32_t slots)
 }
 
 void
-FeedControl::writeError (int code, const std::string &message)
+FeedControl::writeError (int code, int track, const std::string &message)
 {
 	size_t length = std::min(message.size(), static_cast<size_t>(FEED_MESSAGE_SIZE - 1));
 	while (length > 0 && length < message.size() && (static_cast<unsigned char>(message[length]) & 0xc0) == 0x80) { length -= 1; }
 	seqWrite(writer_seq, [&] () {
 		error_code.store(code, std::memory_order_relaxed);
+		error_track.store(track, std::memory_order_relaxed);
 		for (size_t i = 0; i < length; i++) { error_message[i].store(message[i], std::memory_order_relaxed); }
 		error_message[length].store(0, std::memory_order_relaxed);
 	});
 }
 
 int
-FeedControl::readError (std::string *message) const
+FeedControl::readError (std::string *message, int *track) const
 {
 	int32_t code = 0;
+	int32_t origin = -1;
 	char buffer[FEED_MESSAGE_SIZE];
 	seqRead(writer_seq, [&] () {
 		code = error_code.load(std::memory_order_relaxed);
+		origin = error_track.load(std::memory_order_relaxed);
 		for (int i = 0; i < FEED_MESSAGE_SIZE; i++) { buffer[i] = error_message[i].load(std::memory_order_relaxed); }
 	});
 	buffer[FEED_MESSAGE_SIZE - 1] = 0;
 	*message = buffer;
+	*track = origin;
 	return code;
 }

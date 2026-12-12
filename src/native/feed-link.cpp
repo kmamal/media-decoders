@@ -78,10 +78,10 @@ FeedLink::_wakeReaders ()
 }
 
 void
-FeedLink::_writeFailure (int code, const std::string &message)
+FeedLink::_writeFailure (const TrackFailure &failure)
 {
 	if (_failure_written) { return; }
 	_failure_written = true;
-	_control->writeError(code, message);
+	_control->writeError(failure.code, failure.track, failure.message);
 	_wakeReaders();
 }

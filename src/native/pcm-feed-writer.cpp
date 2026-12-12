@@ -38,7 +38,7 @@ PcmFeedWriter::PcmFeedWriter (const Napi::CallbackInfo &info)
 		error.Set("code", Napi::String::New(env, "ERR_ALREADY_ATTACHED"));
 		NAPI_THROW_VOID(error);
 	}
-	_frame = av_frame_alloc();
+	_frame = allocFrame();
 	_feed = std::move(audio);
 	_writer.attach(_feed, FeedHub::nextSource(), false, 0, 0, std::numeric_limits<double>::infinity());
 	_flushWakes();
@@ -47,7 +47,6 @@ PcmFeedWriter::PcmFeedWriter (const Napi::CallbackInfo &info)
 PcmFeedWriter::~PcmFeedWriter ()
 {
 	_release();
-	av_frame_free(&_frame);
 }
 
 void
@@ -76,11 +75,11 @@ PcmFeedWriter::_configure (int s, int in_channels, int out_channels)
 	_frame->format = AV_SAMPLE_FMT_FLTP;
 	av_channel_layout_uninit(&_frame->ch_layout);
 	av_channel_layout_default(&_frame->ch_layout, in_channels);
-	if (slot.resampler.configure(_frame, _writer.rate(s), out_channels, PHASE_SHIFT) < 0) { return false; }
+	if (slot.resampler.configure(_frame.get(), _writer.ring(s).rate(), out_channels, PHASE_SHIFT) < 0) { return false; }
 	slot.in_channels = in_channels;
 	slot.out_channels = out_channels;
 	slot.out.resize(out_channels);
-	_writer.setChannels(s, out_channels, 0);
+	_writer.ring(s).setChannels(out_channels, 0);
 	return true;
 }
 
@@ -88,43 +87,44 @@ void
 PcmFeedWriter::_writeSlot (int s, const float *const *planes, int channels, int64_t frames)
 {
 	Slot &slot = _slots[s];
-	const int out_channels = _writer.outputChannels(s, channels);
-	if ((!slot.resampler.swr || slot.in_channels != channels || slot.out_channels != out_channels) && !_configure(s, channels, out_channels)) { return; }
+	RingWriter &ring = _writer.ring(s);
+	const int out_channels = ring.outputChannels(channels);
+	if ((!slot.resampler.configured() || slot.in_channels != channels || slot.out_channels != out_channels) && !_configure(s, channels, out_channels)) { return; }
 
-	const int rate = _writer.rate(s);
-	const int64_t capacity = _writer.capacity(s);
+	const int rate = ring.rate();
+	const int64_t capacity = ring.capacity();
 	const int64_t chunk = static_cast<int64_t>(std::ceil(static_cast<double>(frames) * rate / _rate));
 	slot.chunk = std::max(slot.chunk, chunk);
 	if (slot.base == 0) { slot.base = static_cast<int64_t>(std::ceil(_latency * rate)); }
 	const int64_t target = std::max<int64_t>(1, std::min(slot.base + 2 * slot.chunk, capacity / 2));
 
-	int64_t fill = capacity - _writer.freeFrames(s);
+	int64_t fill = capacity - ring.freeFrames();
 	if (fill > std::max(capacity / 2, 2 * target)) {
-		_writer.trim(s, target);
-		fill = capacity - _writer.freeFrames(s);
+		ring.trim(target);
+		fill = capacity - ring.freeFrames();
 		slot.fill = static_cast<double>(fill);
 	}
 	if (!slot.primed || fill == 0) {
 		if (slot.primed) { slot.base = std::min(capacity / 2, slot.base * 3 / 2); }
-		fill += _writer.write(s, nullptr, std::max<int64_t>(0, target - fill));
+		fill += ring.write(nullptr, std::max<int64_t>(0, target - fill));
 		slot.primed = true;
 		slot.fill = static_cast<double>(fill);
 	}
 	slot.fill += (static_cast<double>(fill) - slot.fill) * SMOOTHING;
 	const double correction = std::clamp((slot.fill - static_cast<double>(target)) / static_cast<double>(target) * GAIN, -MAX_CORRECTION, MAX_CORRECTION);
-	swr_set_compensation(slot.resampler.swr, static_cast<int>(-std::lround(correction * rate)), rate);
+	slot.resampler.setCompensation(static_cast<int>(-std::lround(correction * rate)), rate);
 
-	const int room = swr_get_out_samples(slot.resampler.swr, static_cast<int>(frames));
+	const int room = slot.resampler.outSamples(static_cast<int>(frames));
 	if (room <= 0) { return; }
 	std::vector<float *> out(out_channels);
 	for (int c = 0; c < out_channels; c++) {
 		if (static_cast<int>(slot.out[c].size()) < room) { slot.out[c].resize(room); }
 		out[c] = slot.out[c].data();
 	}
-	const int count = swr_convert(slot.resampler.swr, reinterpret_cast<uint8_t **>(out.data()), room, reinterpret_cast<const uint8_t **>(const_cast<const float **>(planes)), static_cast<int>(frames));
+	const int count = slot.resampler.convert(reinterpret_cast<uint8_t **>(out.data()), room, reinterpret_cast<const uint8_t **>(const_cast<const float **>(planes)), static_cast<int>(frames));
 	if (count <= 0) { return; }
-	if (_writer.freeFrames(s) < count) { _writer.trim(s, target); }
-	_writer.write(s, out.data(), count);
+	if (ring.freeFrames() < count) { ring.trim(target); }
+	ring.write(out.data(), count);
 }
 
 Napi::Value
@@ -160,7 +160,7 @@ PcmFeedWriter::write (const Napi::CallbackInfo &info)
 	}
 	_writer.trackProgress();
 	for (int s = 0; s < AudioFeedWriter::SLOTS; s++) {
-		if (_writer.live(s)) { _writeSlot(s, planes.data(), channels, frames); }
+		if (_writer.ring(s).live()) { _writeSlot(s, planes.data(), channels, frames); }
 	}
 	_flushWakes();
 	return env.Undefined();

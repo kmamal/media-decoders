@@ -1,5 +1,5 @@
 #include "file-info.h"
-#include "video-track.h"
+#include "video-output.h"
 #include "audio-pipeline.h"
 #include <cmath>
 #include <algorithm>
@@ -21,7 +21,7 @@ _bestStream (AVFormatContext *format, AVMediaType type)
 
 
 FileInfo
-readFileInfo (AVFormatContext *format, const std::vector<std::unique_ptr<StreamTrack>> &tracks, double start_time, double duration)
+readFileInfo (AVFormatContext *format, double start_time, double duration)
 {
 	FileInfo result;
 	result.duration = duration;
@@ -30,13 +30,12 @@ readFileInfo (AVFormatContext *format, const std::vector<std::unique_ptr<StreamT
 	result.best_video = _bestStream(format, AVMEDIA_TYPE_VIDEO);
 	result.best_audio = _bestStream(format, AVMEDIA_TYPE_AUDIO);
 
-	for (const auto &entry : tracks) {
-		const StreamTrack &track = *entry;
-		const AVStream *stream = track.stream;
+	for (unsigned int i = 0; i < format->nb_streams; i++) {
+		const AVStream *stream = format->streams[i];
 		const AVCodecParameters *params = stream->codecpar;
 
 		TrackInfo info;
-		info.type = track.type;
+		info.type = params->codec_type;
 		info.codec = avcodec_get_name(params->codec_id);
 		info.decodable = avcodec_find_decoder(params->codec_id) != nullptr;
 		info.language = _tag(stream, "language");
@@ -48,8 +47,8 @@ readFileInfo (AVFormatContext *format, const std::vector<std::unique_ptr<StreamT
 			: 0;
 		info.duration = stream->duration != AV_NOPTS_VALUE ? toSeconds(stream->duration, stream->time_base) : -1;
 
-		if (track.type == AVMEDIA_TYPE_VIDEO) {
-			const VideoTrack *video = static_cast<const VideoTrack *>(&track);
+		if (params->codec_type == AVMEDIA_TYPE_VIDEO) {
+			const Orientation orientation = Orientation::of(params);
 			const int width = params->width;
 			const int height = params->height;
 			int display_width = width;
@@ -63,20 +62,20 @@ readFileInfo (AVFormatContext *format, const std::vector<std::unique_ptr<StreamT
 					display_height = static_cast<int>(std::lround(height / av_q2d(sar)));
 				}
 			}
-			if (video->orientation().swap) { std::swap(display_width, display_height); }
+			if (orientation.swap) { std::swap(display_width, display_height); }
 			const AVRational rate = av_guess_frame_rate(format, const_cast<AVStream *>(stream), nullptr);
 			info.width = width;
 			info.height = height;
 			info.display_width = display_width;
 			info.display_height = display_height;
-			info.rotation = video->orientation().rotation();
-			info.flip = video->orientation().mirrored();
+			info.rotation = orientation.rotation();
+			info.flip = orientation.mirrored();
 			info.frame_rate = rate.num > 0 ? av_q2d(rate) : -1;
 			info.color_matrix = matrixName(defaultColorspace(params->color_space, height));
 			info.full_range = params->color_range == AVCOL_RANGE_JPEG;
 			info.transfer = transferName(params->color_trc);
 		}
-		else if (track.type == AVMEDIA_TYPE_AUDIO) {
+		else if (params->codec_type == AVMEDIA_TYPE_AUDIO) {
 			info.sample_rate = params->sample_rate;
 			info.channels = params->ch_layout.nb_channels;
 			if (av_q2d(stream->time_base) * params->sample_rate <= 1) { info.seek_preroll = AudioPipeline::preroll(stream); }

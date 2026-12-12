@@ -3,6 +3,7 @@
 
 #include "feed-reader-core-base.h"
 #include "audio-feed.h"
+#include "time-stretcher.h"
 #include <limits>
 
 struct AudioFeedReadInfo {
@@ -33,19 +34,22 @@ public:
 	int channels () const { return _channels; }
 	bool ended () const;
 
-	size_t read (float **out, uint32_t plane_count, size_t frames, double rate, double gain);
+	size_t read (float **out, uint32_t plane_count, size_t frames, double rate, double gain, bool preserve_pitch = false);
 	size_t readBlock (float **out, uint32_t plane_count, size_t stride, size_t frames, int64_t expected, AudioFeedReadInfo *block);
-	bool ready (double frames, double rate);
+	bool ready (double frames, double rate, bool preserve_pitch = false);
 
 private:
 	AudioFeedRing &_ring () const { return _header->rings[_slot]; }
 	double _skipToStart ();
+	void _storeHeard (bool stretching);
 	size_t _read (float **out, uint32_t plane_count, size_t stride, size_t frames, double rate, double gain_from, double gain_to, int64_t expected, bool span, AudioFeedReadInfo *block);
 
 	AudioFeedBlockRef _block;
 	int _rate = 0;
 	int _channels = 0;
 	double _gain = std::numeric_limits<double>::quiet_NaN();
+	TimeStretcher _stretcher;
+	bool _stretching = false;
 };
 
 #endif // _MEDIA_DECODERS_AUDIO_FEED_READER_CORE_H_

@@ -160,5 +160,6 @@ VideoFeedReaderCore::ready () const
 	if (_header->control.seeking()) { return false; }
 	if (current.ended || _block->hasReady()) { return true; }
 	std::string message;
-	return _header->control.readError(&message) != 0;
+	int track = -1;
+	return _header->control.readError(&message, &track) != 0;
 }

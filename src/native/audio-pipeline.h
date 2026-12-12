@@ -17,7 +17,7 @@ public:
 
 	bool push (const AVFrame *frame, int out_rate, int out_channels);
 	int flush ();
-	bool needsFlush () const { return _resampler.swr && !_flushed; }
+	bool needsFlush () const { return _resampler.configured() && !_flushed; }
 
 	int channels () const { return _channels; }
 	int64_t pending () const { return _count; }

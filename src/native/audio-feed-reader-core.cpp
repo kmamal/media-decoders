@@ -1,6 +1,7 @@
 #include "audio-feed-reader-core.h"
 #include <cmath>
 #include <algorithm>
+#include <vector>
 
 
 AudioFeedPosition
@@ -23,7 +24,9 @@ audioFeedPosition (AudioFeedState *header, double lag)
 		const AudioFeedRing &ring = header->rings[primary];
 		double consumed = 0;
 		seqRead(control.readers[primary].seq, [&] () {
-			consumed = ring.consumed.load(std::memory_order_relaxed);
+			consumed = ring.stretching.load(std::memory_order_relaxed) != 0
+				? ring.heard.load(std::memory_order_relaxed)
+				: ring.consumed.load(std::memory_order_relaxed);
 		});
 		bool same = false;
 		seqRead(control.writer_seq, [&] () {
@@ -74,13 +77,19 @@ AudioFeedReaderCore::start (int rate, int channels, bool fixed, int64_t frames, 
 {
 	_rate = rate;
 	_block = std::make_shared<AudioFeedBlock>(channels, fixed, rate, frames);
-	_begin(std::move(wake), _block, preferred, [] () {});
+	_stretcher.configure(rate, channels);
+	_stretching = false;
+	_begin(std::move(wake), _block, preferred, [&] () {
+		_ring().stretching.store(0, std::memory_order_relaxed);
+	});
 }
 
 void
 AudioFeedReaderCore::close ()
 {
 	if (!_end()) { return; }
+	_stretcher.reset();
+	_stretching = false;
 	_block.reset();
 	_unclaim();
 }
@@ -89,7 +98,7 @@ AudioFeedReaderCore::close ()
 bool
 AudioFeedReaderCore::ended () const
 {
-	if (!_open) { return false; }
+	if (!_open || _stretcher.pending()) { return false; }
 	AudioFeedState *header = _header;
 	const AudioFeedRing &ring = _ring();
 	if (header->control.pending()) { return false; }
@@ -161,13 +170,57 @@ _readState (const FeedControl &control, const AudioFeedRing &ring, double positi
 	state->limit = limit;
 }
 
+void
+AudioFeedReaderCore::_storeHeard (bool stretching)
+{
+	AudioFeedRing &ring = _ring();
+	const double heard = ring.consumed.load(std::memory_order_relaxed) - _stretcher.held();
+	seqWrite(_reader().seq, [&] () {
+		ring.stretching.store(stretching ? 1 : 0, std::memory_order_relaxed);
+		ring.heard.store(heard, std::memory_order_relaxed);
+	});
+	_stretching = stretching;
+}
+
 size_t
-AudioFeedReaderCore::read (float **out, uint32_t plane_count, size_t frames, double rate, double gain)
+AudioFeedReaderCore::read (float **out, uint32_t plane_count, size_t frames, double rate, double gain, bool preserve_pitch)
 {
 	const double gain_from = std::isnan(_gain) ? gain : _gain;
 	_gain = gain;
 	AudioFeedReadInfo info;
-	return _read(out, plane_count, 1, frames, rate, gain_from, gain, -1, true, &info);
+	const bool stretch = _open && preserve_pitch && rate != 1;
+	if (!stretch && !_stretcher.pending()) {
+		if (_stretching) { _storeHeard(false); }
+		return _read(out, plane_count, 1, frames, rate, gain_from, gain, -1, true, &info);
+	}
+
+	size_t written = 0;
+	if (stretch) {
+		const uint32_t channels = static_cast<uint32_t>(_block->channels);
+		written = _stretcher.process(out, plane_count, frames, rate, [&] (float **planes, size_t count) {
+			AudioFeedReadInfo pulled;
+			return _read(planes, channels, 1, count, 1, 1, 1, -1, true, &pulled);
+		});
+		_storeHeard(_stretcher.pending());
+	}
+	else {
+		written = _stretcher.drain(out, plane_count, frames);
+		_storeHeard(_stretcher.pending());
+		if (written < frames && !_stretcher.pending()) {
+			std::vector<float *> rest(plane_count);
+			for (uint32_t c = 0; c < plane_count; c++) { rest[c] = out[c] + written; }
+			written += _read(rest.data(), plane_count, 1, frames - written, rate, 1, 1, -1, true, &info);
+		}
+	}
+
+	for (uint32_t c = 0; c < plane_count; c++) { std::fill(out[c] + written, out[c] + frames, 0.0f); }
+	if (gain_from != 1 || gain != 1) {
+		const double step = frames > 0 ? (gain - gain_from) / static_cast<double>(frames) : 0;
+		for (uint32_t c = 0; c < plane_count; c++) {
+			for (size_t i = 0; i < written; i++) { out[c][i] *= static_cast<float>(gain_from + step * static_cast<double>(i + 1)); }
+		}
+	}
+	return written;
 }
 
 size_t
@@ -280,7 +333,7 @@ AudioFeedReaderCore::_read (float **out, uint32_t plane_count, size_t stride, si
 			state = next;
 		}
 
-		// Pairs with the release fence in AudioFeedWriter::write: if the start moved past this block, the writer may have overwritten it.
+		// Pairs with the release fence in RingWriter::_write: if the start moved past this block, the writer may have overwritten it.
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (static_cast<double>(ring.start_index.load(std::memory_order_relaxed)) <= start_position) { break; }
 		*info = initial;
@@ -304,9 +357,12 @@ AudioFeedReaderCore::_read (float **out, uint32_t plane_count, size_t stride, si
 }
 
 bool
-AudioFeedReaderCore::ready (double frames, double rate)
+AudioFeedReaderCore::ready (double frames, double rate, bool preserve_pitch)
 {
 	if (!_open) { return true; }
+	const bool stretch = preserve_pitch && rate != 1;
+	const size_t deficit = stretch ? _stretcher.deficit(static_cast<size_t>(std::ceil(frames)), rate) : 0;
+	if (stretch && deficit == 0) { return true; }
 
 	AudioFeedState *header = _header;
 	const AudioFeedRing &ring = _ring();
@@ -318,7 +374,9 @@ AudioFeedReaderCore::ready (double frames, double rate)
 	if (!state.has) { return state.end >= 0 && position >= static_cast<double>(state.end) - 1e-9; }
 
 	const double needed = std::min(
-		(frames - 1) * rate + (rate == 1 && position == std::floor(position) ? 1 : 2),
+		stretch
+			? static_cast<double>(deficit) + (position == std::floor(position) ? 0 : 1)
+			: (frames - 1) * rate + (rate == 1 && position == std::floor(position) ? 1 : 2),
 		static_cast<double>(_block->capacity / 2));
 	const int channels = state.entry.channels;
 	const int64_t first_slot = state.entry.slot;

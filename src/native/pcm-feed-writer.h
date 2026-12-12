@@ -37,7 +37,7 @@ private:
 	AudioFeedStateRef _feed;
 	AudioFeedWriter _writer;
 	Slot _slots[AudioFeedWriter::SLOTS];
-	AVFrame *_frame = nullptr;
+	FramePtr _frame;
 	int _rate = 0;
 	double _latency = 0;
 	bool _ended = false;

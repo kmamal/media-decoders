@@ -6,6 +6,7 @@
 #include "audio-feed-reader.h"
 #include "video-feed-reader.h"
 #include "pcm-feed-writer.h"
+#include "feed-limits.h"
 #include <set>
 #include <string>
 

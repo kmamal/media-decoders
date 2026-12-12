@@ -7,9 +7,6 @@
 #include <memory>
 #include <vector>
 
-static constexpr uint32_t AUDIO_FEED_MAX_CHANNELS = 512;
-static constexpr int64_t AUDIO_FEED_MIN_FRAMES = 256;
-static constexpr int64_t AUDIO_FEED_MAX_SAMPLES = int64_t(1) << 28;
 static constexpr int AUDIO_FEED_LOG_SIZE = 64;
 static constexpr int AUDIO_FEED_LOG_SPARE = 8;
 
@@ -34,6 +31,8 @@ struct AudioFeedRing {
 
 	std::atomic<double> consumed;
 	std::atomic<double> starved;
+	std::atomic<int32_t> stretching;
+	std::atomic<double> heard;
 	std::atomic<int32_t> reading;
 };
 

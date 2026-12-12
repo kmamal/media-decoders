@@ -7,30 +7,20 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include "env-registry.h"
+#include "closeable-wrap.h"
 #include <vector>
 
 template <typename T, typename Core>
-class FeedReaderBase : public Napi::ObjectWrap<T> {
-public:
-	static void closeAll (Napi::Env env)
-	{
-		for (T *reader : _registry.take(env)) { reader->_close(); }
-	}
+class FeedReaderBase : public CloseableWrap<T> {
+	friend class CloseableWrap<T>;
 
 protected:
 	using Wrap = Napi::ObjectWrap<T>;
 	using Callback = Napi::Value (T::*)(const Napi::CallbackInfo &);
 
 	FeedReaderBase (const Napi::CallbackInfo &info)
-		: Wrap(info)
-		, _env(info.Env())
+		: CloseableWrap<T>(info)
 	{}
-
-	~FeedReaderBase ()
-	{
-		_registry.remove(_env, static_cast<T *>(this));
-	}
 
 	static Napi::Function _define (Napi::Env env, const char *name, std::vector<typename Wrap::PropertyDescriptor> properties)
 	{
@@ -65,7 +55,6 @@ protected:
 		_tsfn = Napi::ThreadSafeFunction::New(env, callback.As<Napi::Function>(), name, 0, 1);
 		_tsfn.Unref(env);
 		_started = true;
-		_registry.add(env, static_cast<T *>(this));
 		_waker = std::make_shared<Waker>();
 		_waker->tsfn = _tsfn;
 		return [waker = _waker] () {
@@ -117,11 +106,13 @@ protected:
 	{
 		Napi::Env env = info.Env();
 		std::string message;
-		const int code = _core.error(&message);
+		int track = -1;
+		const int code = _core.error(&message, &track);
 		if (code == 0) { return env.Null(); }
 		Napi::Object result = Napi::Object::New(env);
 		result.Set("code", Napi::Number::New(env, code));
 		result.Set("message", Napi::String::New(env, message));
+		result.Set("track", Napi::Number::New(env, track));
 		return result;
 	}
 
@@ -132,15 +123,11 @@ protected:
 		bool alive = true;
 	};
 
-	Napi::Env _env;
 	Core _core;
 	Napi::ThreadSafeFunction _tsfn;
 	std::shared_ptr<Waker> _waker;
 	bool _started = false;
 	bool _waiting = false;
-
-private:
-	static inline EnvRegistry<T> _registry;
 };
 
 #endif // _MEDIA_DECODERS_FEED_READER_BASE_H_

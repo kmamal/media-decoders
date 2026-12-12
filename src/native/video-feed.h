@@ -7,8 +7,6 @@
 #include <memory>
 #include <vector>
 
-static constexpr int VIDEO_FEED_MAX_FRAMES = 1024;
-
 enum class ReadMode : int32_t {
 	None = 0,
 	Read = 1,

@@ -8,21 +8,67 @@ if (C.platform === 'win32') {
 }
 
 const nativeDir = Path.join(C.dir.root, 'src/native')
-const sources = [
+const feedSources = [
 	'feed',
 	'feed-link',
 	'audio-feed',
 	'audio-feed-writer',
+	'audio-primary',
+	'ring-writer',
 	'audio-feed-reader-core',
+	'time-stretcher',
 	'video-feed',
 	'video-feed-writer',
 	'video-feed-reader-core',
-].map((name) => Path.join(nativeDir, `${name}.cpp`))
-const harness = Path.join(C.dir.root, 'tests/native/feed-test.cpp')
+]
+const fileSources = [
+	...feedSources,
+	'byte-source-state',
+	'file-core',
+	'file-demuxer',
+	'file-scheduler',
+	'stall-monitor',
+	'timeline-controller',
+	'event-queue',
+	'file-info',
+	'log-capture',
+	'codec',
+	'threaded-decoder',
+	'inline-decoder',
+	'track-set',
+	'track',
+	'video-track',
+	'video-track-frames',
+	'audio-track',
+	'silent-track',
+	'audio-pipeline',
+	'video-output',
+	'media-input',
+	'resampler',
+	'audio-trim',
+]
+const ffmpegLib = Path.join(C.dir.ffmpeg, 'full/lib')
+const targets = [
+	{ name: 'feed-test', sources: feedSources, libs: [], args: [], tsan: [] },
+	{
+		name: 'file-test',
+		sources: fileSources,
+		libs: [
+			`-L${ffmpegLib}`,
+			`-Wl,-rpath,${ffmpegLib}`,
+			'-lavformat',
+			'-lavcodec',
+			'-lswresample',
+			'-lswscale',
+			'-lavutil',
+		],
+		args: [ Path.join(C.dir.root, 'tests/fixtures') ],
+		tsan: [ `suppressions=${Path.join(C.dir.root, 'tests/tsan-suppressions.txt')}` ],
+	},
+]
 
 const outDir = Path.join(C.dir.build, 'native-tests')
 await Fs.promises.mkdir(outDir, { recursive: true })
-const binary = Path.join(outDir, 'feed-test')
 
 // So that it can be chained after a run with a preloaded sanitizer.
 const env = { ...process.env }
@@ -45,14 +91,21 @@ const flags = [
 ]
 
 const compiler = process.env.CXX || 'c++'
-console.log("compile", binary)
-execFileSync(compiler, [ ...flags, ...sources, harness, '-o', binary ], { stdio: 'inherit', env })
+for (const { name, sources, libs, args, tsan } of targets) {
+	const binary = Path.join(outDir, name)
+	const files = [
+		...sources.map((source) => Path.join(nativeDir, `${source}.cpp`)),
+		Path.join(C.dir.root, `tests/native/${name}.cpp`),
+	]
+	console.log("compile", binary)
+	execFileSync(compiler, [ ...flags, ...files, ...libs, '-o', binary ], { stdio: 'inherit', env })
 
-console.log("run", binary)
-execFileSync(binary, process.argv.slice(2), {
-	stdio: 'inherit',
-	env: {
-		...env,
-		TSAN_OPTIONS: `halt_on_error=1 ${env.TSAN_OPTIONS ?? ''}`.trim(),
-	},
-})
+	console.log("run", binary)
+	execFileSync(binary, [ ...args, ...process.argv.slice(2) ], {
+		stdio: 'inherit',
+		env: {
+			...env,
+			TSAN_OPTIONS: [ 'halt_on_error=1', ...tsan, env.TSAN_OPTIONS ?? '' ].join(' ').trim(),
+		},
+	})
+}

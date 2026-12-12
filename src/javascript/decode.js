@@ -1,9 +1,57 @@
-const { bindings, codedError, checkOptions, checkSignal, checkNumber, checkInteger } = require('./common')
+const { bindings, codedError } = require('./common')
+const { checkOptions, checkSignal, checkNumber, checkInteger, parseAudioReaderOptions, parseVideoReaderOptions } = require('./options')
 const { parseSource } = require('./byte-source')
-const { openParsed } = require('./media-file')
-const { checkVideoOptions } = require('./video-reader')
-const { checkSampleRate, readChannelOptions } = require('./feed')
+const { openParsed, bestTrack, openReader, seekBefore } = require('./media-file')
 
+
+const fileScope = async function * (parsed, signal, body) {
+	const file = await openParsed(parsed, { signal })
+	const onAbort = () => { file._close() }
+	signal?.addEventListener('abort', onAbort, { once: true })
+	try {
+		signal?.throwIfAborted()
+		for await (const value of body(file)) {
+			signal?.throwIfAborted()
+			yield value
+		}
+		signal?.throwIfAborted()
+	}
+	catch (error) {
+		signal?.throwIfAborted()
+		throw error
+	}
+	finally {
+		signal?.removeEventListener('abort', onAbort)
+		file._close()
+	}
+}
+
+const firstValue = async (iterator) => {
+	try {
+		const { value } = await iterator.next()
+		return value ?? null
+	}
+	finally {
+		await iterator.return()
+	}
+}
+
+const pickTrack = (file, type, selectTrack) => {
+	if (selectTrack === undefined) {
+		const best = bestTrack(file, type)
+		if (best) { return best }
+		const tracks = file.tracks.filter((track) => track.type === type)
+		if (tracks.length === 0) { throw codedError('ERR_NO_TRACK', `no ${type} track`) }
+		throw codedError('ERR_NO_DECODER', `no decoder for ${tracks[0].codec}`)
+	}
+	const tracks = file.tracks.filter((track) => track.type === type)
+	if (tracks.length === 0) { throw codedError('ERR_NO_TRACK', `no ${type} track`) }
+	const track = selectTrack(tracks)
+	if (track === undefined || track === null) { throw codedError('ERR_NO_TRACK', `no ${type} track was chosen`) }
+	if (!tracks.includes(track)) { throw new TypeError(`selectTrack must return one of the given ${type} tracks`) }
+	if (!track.decodable) { throw codedError('ERR_NO_DECODER', `no decoder for ${track.codec}`) }
+	return track
+}
 
 const ownInput = (parsed) => {
 	if (parsed.input instanceof Uint8Array) { parsed.input = bindings.copyBytes(parsed.input) }
@@ -54,7 +102,8 @@ class DecodedAudioBuilder {
 }
 
 const readAudio = async (file, options, interleaved) => {
-	const { selectTrack, sampleRate, maxFrames, start, end } = options
+	const { selectTrack, readerOptions, maxFrames, start, end } = options
+	const { sampleRate } = readerOptions
 	const track = pickTrack(file, 'audio', selectTrack)
 	const rate = sampleRate ?? track.sampleRate
 	const first = Math.round(start * rate)
@@ -65,16 +114,10 @@ const readAudio = async (file, options, interleaved) => {
 	if (tooLong(duration * rate)) { throw codedError('ERR_TOO_LONG', "the decoded audio is too long") }
 
 	const expected = duration > 0 ? Math.max(0, Math.ceil(Math.min(duration * rate, last) - first)) : 0
-	const reader = track._createReader({ sampleRate: rate, channels: options.channels, maxChannels: options.maxChannels }, Math.min(DECODE_BUFFER_FRAMES, Math.max(DECODE_CHUNK_FRAMES, expected)))
+	const reader = openReader(track, { ...readerOptions, sampleRate: rate, buffer: Math.min(DECODE_BUFFER_FRAMES, Math.max(DECODE_CHUNK_FRAMES, expected)) })
 	const { channels } = reader
 	const output = new DecodedAudioBuilder(channels, interleaved, expected || DECODE_CHUNK_FRAMES)
-	let segment = 0
-	// _seekPreroll is null in containers whose timestamps are coarser than one sample, such as Matroska and WebM (whole milliseconds).
-	// A seek there can't land on an exact sample, so all of the audio before start is decoded instead.
-	if (track._seekPreroll !== null) {
-		const time = Math.floor(start - track._seekPreroll)
-		if (time > 0 && time < duration) { segment = file.seek(time) }
-	}
+	let segment = seekBefore(track, start, duration)
 
 	const read = (into) => {
 		if (!into) {
@@ -130,49 +173,13 @@ const runDecodeAudio = (source, options, interleaved) => {
 	checkOptions(options)
 	const { selectTrack, sampleRate, channels, maxChannels, maxFrames, start = 0, end, signal } = options
 	checkSelectTrack(selectTrack)
-	if (sampleRate !== undefined) { checkSampleRate(sampleRate) }
-	readChannelOptions(channels, maxChannels)
+	const readerOptions = parseAudioReaderOptions({ sampleRate, channels, maxChannels })
 	if (maxFrames !== undefined) { checkInteger(maxFrames, "maxFrames must be a positive integer", (x) => x > 0 && Number.isSafeInteger(x)) }
 	checkRange(start, end)
 	checkSignal(signal)
-	const parsed = parseSource(source)
-	const { byteSource } = parsed
-	if (signal?.aborted) {
-		byteSource?._close()
-		return Promise.reject(signal.reason)
-	}
-
-	const opening = openParsed(parsed)
-
-	let file = null
-	let aborted = false
-	let onAbort = null
-	const cancelled = new Promise((resolve) => {
-		onAbort = () => {
-			aborted = true
-			byteSource?._close()
-			file?._close()
-			resolve(signal.reason)
-		}
-		signal?.addEventListener('abort', onAbort, { once: true })
-	})
-
-	const run = async () => {
-		try {
-			file = await opening
-			if (aborted) { file._close() }
-			return await readAudio(file, { selectTrack, sampleRate, channels, maxChannels, maxFrames, start, end }, interleaved)
-		}
-		finally {
-			file?._close()
-			byteSource?._close()
-		}
-	}
-
-	const result = run()
-	if (!signal) { return result }
-	return Promise.race([ result, cancelled.then((reason) => { throw reason }) ])
-		.finally(() => { signal.removeEventListener('abort', onAbort) })
+	return firstValue(fileScope(parseSource(source), signal, async function * decodeAudioBody (file) {
+		yield await readAudio(file, { selectTrack, readerOptions, maxFrames, start, end }, interleaved)
+	}))
 }
 
 const decodeAudio = (source, options = {}) => runDecodeAudio(source, options, false)
@@ -180,55 +187,21 @@ const decodeAudio = (source, options = {}) => runDecodeAudio(source, options, fa
 const decodeAudioInterleaved = (source, options = {}) => runDecodeAudio(source, options, true)
 
 
-const pickTrack = (file, type, selectTrack) => {
-	if (selectTrack === undefined) {
-		const best = file.tracks[file._bestTracks[type]]
-		if (best) { return best }
-		const tracks = file.tracks.filter((track) => track.type === type)
-		if (tracks.length === 0) { throw codedError('ERR_NO_TRACK', `no ${type} track`) }
-		throw codedError('ERR_NO_DECODER', `no decoder for ${tracks[0].codec}`)
-	}
-	const tracks = file.tracks.filter((track) => track.type === type)
-	if (tracks.length === 0) { throw codedError('ERR_NO_TRACK', `no ${type} track`) }
-	const track = selectTrack(tracks)
-	if (track === undefined || track === null) { throw codedError('ERR_NO_TRACK', `no ${type} track was chosen`) }
-	if (!tracks.includes(track)) { throw new TypeError(`selectTrack must return one of the given ${type} tracks`) }
-	if (!track.decodable) { throw codedError('ERR_NO_DECODER', `no decoder for ${track.codec}`) }
-	return track
-}
-
-const readVideo = async function * (parsed, selectTrack, start, end, options, signal) {
-	const file = await openParsed(parsed, { signal })
-	const onAbort = () => { file._close() }
-	signal?.addEventListener('abort', onAbort, { once: true })
-	try {
-		signal?.throwIfAborted()
-		const reader = pickTrack(file, 'video', selectTrack).createReader(options)
-		const segment = start > 0 ? file.seek(start) : 0
-		for (;;) {
-			const frame = await reader.read()
-			if (!frame) {
-				signal?.throwIfAborted()
-				return
-			}
-			if (frame.segment < segment) {
-				reader.release(frame)
-				continue
-			}
-			if (end !== undefined && frame.timestamp >= end) { return }
-			yield frame
+const readVideo = (parsed, selectTrack, start, end, readerOptions, signal) => fileScope(parsed, signal, async function * readVideoBody (file) {
+	const reader = openReader(pickTrack(file, 'video', selectTrack), readerOptions)
+	const segment = start > 0 ? file.seek(start) : 0
+	for (;;) {
+		const frame = await reader.read()
+		if (!frame) { return }
+		if (frame.segment < segment) {
 			reader.release(frame)
+			continue
 		}
+		if (end !== undefined && frame.timestamp >= end) { return }
+		yield frame
+		reader.release(frame)
 	}
-	catch (error) {
-		signal?.throwIfAborted()
-		throw error
-	}
-	finally {
-		signal?.removeEventListener('abort', onAbort)
-		file._close()
-	}
-}
+})
 
 const decodeVideo = (source, options = {}) => {
 	checkOptions(options)
@@ -236,32 +209,20 @@ const decodeVideo = (source, options = {}) => {
 	checkSelectTrack(selectTrack)
 	checkSignal(signal)
 	checkRange(start, end)
-	checkVideoOptions(readerOptions)
+	const parsedOptions = parseVideoReaderOptions(readerOptions)
 	const parsed = parseSource(source)
 	ownInput(parsed)
-	return readVideo(parsed, selectTrack, start, end, readerOptions, signal)
+	return readVideo(parsed, selectTrack, start, end, parsedOptions, signal)
 }
 
 const decodeFrame = (source, time, options = {}) => {
 	checkNumber(time, "time must be a non-negative number", (x) => Number.isFinite(x) && x >= 0)
 	checkOptions(options)
 	const { selectTrack, signal, frames, ...rest } = options
-	const readerOptions = { ...rest, frames: 2 }
 	checkSelectTrack(selectTrack)
 	checkSignal(signal)
-	checkVideoOptions(readerOptions)
-	return firstFrame(parseSource(source), selectTrack, time, readerOptions, signal)
-}
-
-const firstFrame = async (parsed, selectTrack, time, readerOptions, signal) => {
-	const iterator = readVideo(parsed, selectTrack, time, undefined, readerOptions, signal)
-	try {
-		const { value } = await iterator.next()
-		return value ?? null
-	}
-	finally {
-		await iterator.return()
-	}
+	const readerOptions = parseVideoReaderOptions({ ...rest, frames: 2 })
+	return firstValue(readVideo(parseSource(source), selectTrack, time, undefined, readerOptions, signal))
 }
 
 module.exports = {

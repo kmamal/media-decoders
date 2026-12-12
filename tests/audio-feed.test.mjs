@@ -2,6 +2,7 @@ import T from '@kmamal/testing'
 import Fs from 'node:fs'
 import { Worker } from 'node:worker_threads'
 import M from '../src/javascript/index.js'
+import { sessionOf } from '../src/javascript/media-file.js'
 import { root, fixture, sleep, near, multichannelWav, brokenOpus, wav } from './helpers/common.mjs'
 import { readFeed, maxDifference, peak, attachAudio, openTwoTracks } from './helpers/audio-feed.mjs'
 
@@ -296,6 +297,72 @@ T.test("feed reads at a playback rate", async (t) => {
 	t.throwsWith(() => reader.readInto(channels, { rate: null }), (error) => { t.ok(error instanceof TypeError) })
 	t.throwsWith(() => reader.readInto(channels, { gain: null }), (error) => { t.ok(error instanceof TypeError) })
 	t.throwsWith(() => reader.wait(128, { rate: -1 }), (error) => { t.ok(error instanceof RangeError) })
+	reader.close()
+	file.close()
+})
+
+const zeroCrossings = (samples, from, to) => {
+	let count = 0
+	for (let i = from + 1; i < to; i++) {
+		if ((samples[i - 1] < 0) !== (samples[i] < 0)) { count += 1 }
+	}
+	return count
+}
+
+for (const rate of [ 0.5, 0.75, 1.5, 2 ]) {
+	T.test(`feed preserves the pitch at rate ${rate}`, async (t) => {
+		t.timeout(10e3)
+		const { file, feed } = await attachAudio('sine.wav')
+		const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+		const samples = await readFeed(reader, { rate, preservesPitch: true })
+		t.ok(reader.ended)
+		t.ok(Math.abs(samples.length - 44100 / rate) < 44100 * 0.06)
+		const crossings = zeroCrossings(samples, 4410, samples.length - 4410)
+		const expected = 2 * 440 * (samples.length - 8820) / 44100
+		t.ok(Math.abs(crossings - expected) < expected * 0.03)
+		t.ok(peak(samples, 4410, samples.length - 4410) > 0.1)
+		await sleep(20)
+		const position = M.getAudioPosition(feed)
+		t.ok(position.ended)
+		t.ok(near(position.time, 1, 1e-3))
+		reader.close()
+		file.close()
+	})
+}
+
+T.test("feed position follows the stretched audio", async (t) => {
+	t.timeout(10e3)
+	const { file, feed } = await attachAudio('sine.wav')
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+	await readFeed(reader, { limit: 4410, rate: 2, preservesPitch: true })
+	t.ok(near(M.getAudioPosition(feed).time, 0.2, 0.005))
+	await readFeed(reader, { limit: 4410, rate: 2, preservesPitch: true })
+	t.ok(near(M.getAudioPosition(feed).time, 0.4, 0.005))
+	reader.close()
+	file.close()
+})
+
+T.test("feed plays out the stretched audio when the pitch is no longer preserved", async (t) => {
+	t.timeout(10e3)
+	const expected = (await M.decodeAudio(Fs.readFileSync(fixture('sine.wav')))).channels[0]
+	const { file, feed } = await attachAudio('sine.wav')
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+	await readFeed(reader, { limit: 4096, rate: 2, preservesPitch: true })
+	const position = M.getAudioPosition(feed).time
+	const samples = await readFeed(reader, { limit: 8192 })
+	const end = M.getAudioPosition(feed).time
+	t.ok(near(end, position + 8192 / 44100, 0.03))
+	t.equal(maxDifference(samples.subarray(4096), expected, Math.round(end * 44100) - 4096), 0)
+	reader.close()
+	file.close()
+})
+
+T.test("feed checks preservesPitch", async (t) => {
+	const { file, feed } = await attachAudio('sine.wav')
+	const reader = M.createAudioFeedReader(feed, { sampleRate: 44100 })
+	const channels = [ new Float32Array(128) ]
+	t.throwsWith(() => reader.readInto(channels, { preservesPitch: 1 }), (error) => { t.ok(error instanceof TypeError) })
+	t.throwsWith(() => reader.wait(128, { preservesPitch: null }), (error) => { t.ok(error instanceof TypeError) })
 	reader.close()
 	file.close()
 })
@@ -1224,7 +1291,7 @@ T.test("a track attached past its end does not fail", async (t) => {
 			await sleep(5)
 		}
 		await reader.wait()
-		file._poll()
+		sessionOf(file).poll()
 		t.equal(errors, [])
 		reader.close()
 		silentReader.close()
