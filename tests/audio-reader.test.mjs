@@ -352,11 +352,13 @@ T.test("loop turned off after the decoder wrapped", async (t) => {
 	const video = file.tracks.find((x) => x.type === 'video').createReader()
 	const audio = file.tracks.find((x) => x.type === 'audio').createReader({ sampleRate: 48000 })
 	file.setLoop(true)
-	let frame
+	let frame = await video.read()
+	const { segment } = frame
+	video.release(frame)
 	do {
 		frame = await video.read()
 		video.release(frame)
-	} while (frame.segment < 1)
+	} while (frame.segment <= segment)
 	file.setLoop(false)
 	await sleep(100)
 	t.equal(await video.read(), null)
@@ -364,7 +366,7 @@ T.test("loop turned off after the decoder wrapped", async (t) => {
 	let frames = 0
 	let block
 	while ((block = await audio.readChannels(12000))) {
-		t.equal(block.segment, 0)
+		t.equal(block.segment, segment)
 		frames += block.frames
 	}
 	t.equal(frames, 48000)

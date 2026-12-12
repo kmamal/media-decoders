@@ -114,10 +114,11 @@ T.test("closing the video reader leaves the audio reader alone", async (t) => {
 	const frame = await video.read()
 	video.release(frame)
 	let block = await audio.readChannels(12000)
+	const { segment } = block
 	let end = block.timestamp + block.frames / 48000
 	video.close()
 	while ((block = await audio.readChannels(12000))) {
-		t.equal(block.segment, 0)
+		t.equal(block.segment, segment)
 		t.ok(near(block.timestamp, end, 1e-6), { timestamp: block.timestamp, end })
 		end += block.frames / 48000
 	}
