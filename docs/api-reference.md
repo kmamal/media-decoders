@@ -30,6 +30,7 @@ Each one is built on the one below it, and gives up some control for simplicity.
   It consists of the following:
 
     - [createAudioFeed()](#decoderscreateaudiofeed) and [createAudioFeedReader()](#decoderscreateaudiofeedreaderfeed-options), for sound
+    - [createAudioFeedWriter()](#decoderscreateaudiofeedwriterfeed-options), which feeds sound that the program makes itself, such as a microphone's, to the same readers
     - [createVideoFeed()](#decoderscreatevideofeed), [createVideoFeedReader()](#decoderscreatevideofeedreaderfeed-options) and [createVideoFeedSampler()](#decoderscreatevideofeedsamplerfeed-options), for video
     - [audioTrack.attachFeed()](#audiotrackattachfeedfeed), [videoTrack.attachFeed()](#videotrackattachfeedfeed-options), [file.attachSilentFeed()](#fileattachsilentfeedfeed) and [feed.detach()](#feeddetach), which connect a file's tracks to the feeds
     - [getAudioPosition()](#decodersgetaudiopositionfeed-lagframes), which tells what is being heard, to sync the video to it
@@ -130,6 +131,12 @@ Because each layer is built on the one below it, a file decodes the same way whi
     - [audioFeedReader.closed](#audiofeedreaderclosed)
     - [audioFeedReader.primary](#audiofeedreaderprimary)
     - [audioFeedReader.close()](#audiofeedreaderclose)
+  - [decoders.createAudioFeedWriter(feed, options)](#decoderscreateaudiofeedwriterfeed-options)
+  - [class AudioFeedWriter](#class-audiofeedwriter)
+    - [audioFeedWriter.write(channels)](#audiofeedwriterwritechannels)
+    - [audioFeedWriter.end()](#audiofeedwriterend)
+    - [audioFeedWriter.sampleRate](#audiofeedwritersamplerate)
+    - [audioFeedWriter.ended](#audiofeedwriterended)
   - [class VideoFeedConsumer](#class-videofeedconsumer)
     - [Event: 'close'](#video-feed-consumer-event-close)
     - [videoFeedConsumer.release(frame)](#videofeedconsumerreleaseframe)
@@ -254,7 +261,8 @@ Every other error that the library throws or rejects with, except for invalid ar
 - `'ERR_TRACK_TYPE'` The track is of the wrong type for the call, such as a video feed [attached](#audiotrackattachfeedfeed) to an audio track.
 - `'ERR_TRACK_BUSY'` The track already has a reader or a feed.
 - `'ERR_FEED_BUSY'` The feed already has the most readers it can take, which is `8`.
-- `'ERR_ALREADY_ATTACHED'` The feed is already attached to a file, or the file already has a [silent feed](#fileattachsilentfeedfeed).
+- `'ERR_ALREADY_ATTACHED'` The feed is already attached to a file or an [audio feed writer](#class-audiofeedwriter), or the file already has a [silent feed](#fileattachsilentfeedfeed).
+- `'ERR_WRITER_ENDED'` The [audio feed writer](#class-audiofeedwriter) has [ended](#audiofeedwriterend).
 - `'ERR_FEED_DESTROYED'` The feed was [destroyed](#feeddestroy).
 - `'ERR_FOREIGN_FEED'` The feed was created by a different copy of this package, because the project has it installed more than once. Feeds only work within the copy that created them.
 - `'ERR_FILE_CLOSED'`, `'ERR_READER_CLOSED'`, `'ERR_SOURCE_CLOSED'` The file, reader or [byte source](#class-bytesource) is closed.
@@ -912,6 +920,7 @@ Instead, [`decoders.createAudioFeed()`](#decoderscreateaudiofeed) returns object
 
 - Their [`type`](#feedtype) is `'audio'`.
 - They are attached with [`audioTrack.attachFeed()`](#audiotrackattachfeedfeed), or with [`file.attachSilentFeed()`](#fileattachsilentfeedfeed), in which case their [`track`](#feedtrack) is `null`.
+- Instead of a file, they can be written to with [`decoders.createAudioFeedWriter()`](#decoderscreateaudiofeedwriterfeed-options), in which case their [`file`](#feedfile) and [`track`](#feedtrack) are `null`.
 - They are read with [`decoders.createAudioFeedReader()`](#decoderscreateaudiofeedreaderfeed-options).
 - [`decoders.getAudioPosition()`](#decodersgetaudiopositionfeed-lagframes) tells what is being heard from them.
 
@@ -1094,6 +1103,55 @@ When it closes, the role passes on to the next one.
 ### audioFeedReader.close()
 
 Closes the reader.
+
+### decoders.createAudioFeedWriter(feed, options)
+
+- `feed:` [`<AudioFeed>`](#class-audiofeed-extends-feed)`|<SharedArrayBuffer>` An audio feed from [`decoders.createAudioFeed()`](#decoderscreateaudiofeed), or its [`buffer`](#feedbuffer).
+- `options: <object>`
+  - `sampleRate: <number>` The sample rate of the sound that will be written. Must be an integer between `3000` and `768000`.
+  - `latency: <number>` How many seconds of sound to keep buffered for each reader, on top of two of the largest blocks written so far. Must be a positive number. Default: `0.04`
+- Returns: [`<AudioFeedWriter>`](#class-audiofeedwriter)
+
+Attaches a writer to the feed, so that sound that the program makes in real time, such as a microphone's or a synthesizer's, reaches the feed's readers in the same way that a file's sound does.
+The feed can't be attached to a file at the same time, so both this function and [`audioTrack.attachFeed()`](#audiotrackattachfeedfeed) throw `'ERR_ALREADY_ATTACHED'` while the other one holds it.
+
+The writer and the readers run on independent clocks, such as a microphone's and a sound card's, so their rates never match exactly.
+The writer converts the sound to each reader's sample rate and channels, and keeps each reader's buffer at about `latency` seconds plus two of the largest blocks written so far, by playing the sound up to 0.2% faster or slower.
+When a reader stops reading, its oldest sound is dropped to bring it back to that level, and when it runs dry, the writer pads it with silence and buffers half as much more from then on.
+A reader that opens later starts with the sound written after it opened.
+
+[`decoders.getAudioPosition()`](#decodersgetaudiopositionfeed-lagframes) counts the seconds that the primary reader has played since the writer attached, in segment `0`.
+
+## class AudioFeedWriter
+
+The API does not expose the `AudioFeedWriter` class, so you can't (and shouldn't) use it with the `new` operator.
+Instead, [`decoders.createAudioFeedWriter()`](#decoderscreateaudiofeedwriterfeed-options) returns objects of type `AudioFeedWriter`.
+
+### audioFeedWriter.write(channels)
+
+- `channels: <Float32Array>[]` One array per channel of the sound. Must hold between `1` and `512` arrays.
+
+Writes as many frames as the shortest of the arrays holds, to every reader of the feed.
+The number of channels may change from one call to the next.
+The call never blocks.
+
+### audioFeedWriter.end()
+
+Ends the sound and detaches the writer, so that the feed can be attached again.
+The readers become [`ended`](#audiofeedreaderended) once they have played what was written.
+Calling it again does nothing.
+
+### audioFeedWriter.sampleRate
+
+- `<number>`
+
+The sample rate that the writer was created with.
+
+### audioFeedWriter.ended
+
+- `<boolean>`
+
+Is `true` once [`end()`](#audiofeedwriterend) has been called.
 
 ## class VideoFeedConsumer
 

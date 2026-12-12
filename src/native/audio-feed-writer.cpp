@@ -375,6 +375,22 @@ AudioFeedWriter::overrun (int slot, int64_t frames)
 	return true;
 }
 
+bool
+AudioFeedWriter::trim (int slot, int64_t keep)
+{
+	Ring &ring = _rings[slot];
+	if (!ring.live) { return false; }
+	AudioFeedRing &shared = *ring.shared;
+	const int64_t write = shared.write_index.load(std::memory_order_relaxed);
+	const int64_t next = write - std::max<int64_t>(0, keep);
+	if (static_cast<double>(next) <= _consumed(ring, slot)) { return false; }
+	seqWrite(_control->writer_seq, [&] () {
+		shared.start_index.store(next, std::memory_order_relaxed);
+	});
+	ring.seen = _consumed(ring, slot);
+	return true;
+}
+
 double
 AudioFeedWriter::_writtenTime (const Ring &ring) const
 {

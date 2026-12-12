@@ -5,6 +5,7 @@
 #include "feed-binding.h"
 #include "audio-feed-reader.h"
 #include "video-feed-reader.h"
+#include "pcm-feed-writer.h"
 #include <set>
 #include <string>
 
@@ -95,6 +96,7 @@ init (Napi::Env env, Napi::Object exports)
 	exports.Set("initVideoFeed", Napi::Function::New(env, initVideoFeed));
 	exports.Set("destroyFeed", Napi::Function::New(env, destroyFeed));
 	exports.Set("audioPosition", Napi::Function::New(env, audioPosition));
+	exports.Set("PcmFeedWriter", PcmFeedWriter::init(env));
 	exports.Set("VideoFeedReader", VideoFeedReader::init(env));
 	exports.Set("frameLayout", Napi::Function::New(env, _frameLayout));
 	exports.Set("versions", Napi::Function::New(env, _versions));

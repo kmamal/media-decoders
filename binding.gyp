@@ -28,6 +28,7 @@
                 'src/native/audio-feed.cpp',
                 'src/native/audio-feed-reader-core.cpp',
                 'src/native/audio-feed-reader.cpp',
+                'src/native/pcm-feed-writer.cpp',
                 'src/native/video-feed.cpp',
                 'src/native/video-feed-writer.cpp',
                 'src/native/video-feed-reader-core.cpp',

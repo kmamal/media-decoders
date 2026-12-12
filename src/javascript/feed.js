@@ -254,6 +254,32 @@ class AudioFeedReader extends FeedReader {
 
 const createAudioFeedReader = (feed, options) => new AudioFeedReader(feed, options)
 
+class AudioFeedWriter {
+	constructor (feed, options = {}) {
+		checkOptions(options)
+		const { sampleRate, latency = 0.04 } = options
+		checkSampleRate(sampleRate)
+		checkNumber(latency, "latency must be a positive number", (x) => Number.isFinite(x) && x > 0)
+		this._native = new bindings.PcmFeedWriter(feedView(feed), sampleRate, latency)
+		this.sampleRate = sampleRate
+	}
+
+	get ended () { return this._native.ended }
+
+	write (channels) {
+		checkChannelArrays(channels)
+		if (channels.length > limits.maxAudioChannels) { throw new RangeError(`channels must have at most ${limits.maxAudioChannels} arrays`) }
+		if (this.ended) { throw codedError('ERR_WRITER_ENDED', "the writer has ended") }
+		this._native.write(channels)
+	}
+
+	end () {
+		this._native.end()
+	}
+}
+
+const createAudioFeedWriter = (feed, options) => new AudioFeedWriter(feed, options)
+
 
 const FORMATS = [ 'rgba', 'yuv420p', 'gray' ]
 
@@ -447,6 +473,8 @@ module.exports = {
 	compareAudioPositions,
 	AudioFeedReader,
 	createAudioFeedReader,
+	AudioFeedWriter,
+	createAudioFeedWriter,
 	VideoFeedReader,
 	createVideoFeedReader,
 	VideoFeedSampler,

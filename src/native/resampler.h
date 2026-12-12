@@ -8,7 +8,7 @@ public:
 	~Resampler () { reset(); }
 
 	bool matches (const AVFrame *frame) const;
-	int configure (const AVFrame *frame, int out_rate, int out_channels);
+	int configure (const AVFrame *frame, int out_rate, int out_channels, int phase_shift = 16);
 	void reset ();
 
 	SwrContext *swr = nullptr;

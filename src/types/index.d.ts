@@ -153,6 +153,7 @@ export type ErrorCode =
 	| 'ERR_FILE_CLOSED'
 	| 'ERR_READER_CLOSED'
 	| 'ERR_SOURCE_CLOSED'
+	| 'ERR_WRITER_ENDED'
 
 export interface MediaError extends Error {
 	readonly code: ErrorCode
@@ -315,6 +316,18 @@ export interface AudioFeedReader extends EventEmitter {
 	close (): void
 }
 
+export interface AudioFeedWriterOptions {
+	sampleRate: number
+	latency?: number
+}
+
+export interface AudioFeedWriter {
+	readonly sampleRate: number
+	readonly ended: boolean
+	write (channels: Float32Array[]): void
+	end (): void
+}
+
 export interface VideoFeedReaderOptions {
 	format: FrameFormat
 	width: number
@@ -372,6 +385,7 @@ export function createVideoFeed (): VideoFeed
 export function getAudioPosition (feed: AudioFeed | SharedArrayBuffer, lagFrames?: number): AudioFeedPosition
 export function compareAudioPositions (a: AudioFeedPosition, b: AudioFeedPosition): -1 | 0 | 1
 export function createAudioFeedReader (feed: AudioFeed | SharedArrayBuffer, options: AudioFeedReaderOptions): AudioFeedReader
+export function createAudioFeedWriter (feed: AudioFeed | SharedArrayBuffer, options: AudioFeedWriterOptions): AudioFeedWriter
 export function createVideoFeedReader (feed: VideoFeed | SharedArrayBuffer, options: VideoFeedReaderOptions): VideoFeedReader
 export function createVideoFeedSampler (feed: VideoFeed | SharedArrayBuffer, options: VideoFeedReaderOptions): VideoFeedSampler
 export function createByteSource (options?: ByteSourceOptions): ByteSource

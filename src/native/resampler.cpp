@@ -11,7 +11,7 @@ Resampler::matches (const AVFrame *frame) const
 }
 
 int
-Resampler::configure (const AVFrame *frame, int out_rate, int out_channels)
+Resampler::configure (const AVFrame *frame, int out_rate, int out_channels, int phase_shift)
 {
 	reset();
 
@@ -29,7 +29,7 @@ Resampler::configure (const AVFrame *frame, int out_rate, int out_channels)
 	av_channel_layout_uninit(&in_layout);
 	if (result >= 0) {
 		av_opt_set_int(swr, "filter_size", 192, 0);
-		av_opt_set_int(swr, "phase_shift", 16, 0);
+		av_opt_set_int(swr, "phase_shift", phase_shift, 0);
 		av_opt_set_double(swr, "cutoff", 0.9, 0);
 		av_opt_set_int(swr, "linear_interp", 1, 0);
 		av_opt_set_int(swr, "exact_rational", 1, 0);

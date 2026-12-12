@@ -37,6 +37,7 @@ public:
 	void trackProgress ();
 	double stallDelay () const;
 	bool overrun (int slot, int64_t frames);
+	bool trim (int slot, int64_t keep);
 	void setChannels (int slot, int count, int64_t segment);
 	int64_t write (int slot, const float *const *source, int64_t count);
 	int64_t silenceRemaining (int slot);

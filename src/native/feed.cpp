@@ -18,6 +18,7 @@ makeTag ()
 const uint64_t feed_tag = makeTag();
 std::atomic<uint64_t> next_feed_id { 1 };
 std::atomic<uint64_t> next_epoch { 1 };
+std::atomic<uint64_t> next_source_id { 1 };
 std::mutex hub_mutex;
 std::map<uint64_t, FeedRef> hub;
 
@@ -37,6 +38,12 @@ FeedHub::add (const FeedRef &feed)
 	std::unique_lock<std::mutex> lock(hub_mutex);
 	hub[id] = feed;
 	return id;
+}
+
+uint64_t
+FeedHub::nextSource ()
+{
+	return next_source_id.fetch_add(1);
 }
 
 FeedRef

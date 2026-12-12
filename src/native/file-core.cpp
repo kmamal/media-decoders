@@ -6,8 +6,6 @@
 static constexpr size_t MAX_QUEUED_ERRORS = 64;
 static constexpr std::chrono::seconds STALL_REPORT_DELAY { 1 };
 
-static std::atomic<uint64_t> next_file_id { 1 };
-
 static std::mutex &teardowns_mutex = *new std::mutex;
 static std::condition_variable &teardowns_cond = *new std::condition_variable;
 static int teardowns_running = 0;
@@ -34,7 +32,7 @@ FileCore::waitForTeardowns ()
 }
 
 FileCore::FileCore (InputSource &&source, double max_queued_bytes, std::function<void ()> notify)
-	: _id(next_file_id.fetch_add(1))
+	: _id(FeedHub::nextSource())
 	, _notify(std::move(notify))
 	, _source(std::move(source))
 	, _max_queued_bytes(max_queued_bytes)

@@ -162,6 +162,7 @@ namespace FeedHub {
 	uint64_t tag ();
 	uint64_t add (const FeedRef &feed);
 	FeedRef find (uint64_t id);
+	uint64_t nextSource ();
 	bool destroy (uint64_t id);
 }
 
