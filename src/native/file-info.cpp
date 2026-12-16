@@ -36,6 +36,7 @@ readFileInfo (AVFormatContext *format, double start_time, double duration)
 
 		TrackInfo info;
 		info.type = params->codec_type;
+		info.id = stream->id;
 		info.codec = avcodec_get_name(params->codec_id);
 		info.decodable = avcodec_find_decoder(params->codec_id) != nullptr;
 		info.language = _tag(stream, "language");

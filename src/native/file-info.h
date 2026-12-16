@@ -7,6 +7,7 @@
 
 struct TrackInfo {
 	AVMediaType type = AVMEDIA_TYPE_UNKNOWN;
+	int id = 0;
 	std::string codec;
 	bool decodable = false;
 	std::string language;

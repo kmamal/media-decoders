@@ -66,9 +66,11 @@ T.test("track language, title and default", async (t) => {
 		{ index: 2, type: 'audio', language: 'eng', title: 'Commentary', isDefault: false },
 		{ index: 3, type: 'audio', language: 'deu', title: null, isDefault: true },
 	])
+	t.equal(file.tracks.map((x) => x.id), [ 0, 0, 0, 0 ])
 	file.close()
 	const mov = await M.open(fixture('two-audio.mov'))
 	t.equal(mov.tracks.map((x) => x.language), [ null, null ])
+	t.equal(mov.tracks.map((x) => x.id), [ 1, 2 ])
 	mov.close()
 })
 

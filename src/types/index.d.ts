@@ -97,6 +97,7 @@ export interface AudioReader extends EventEmitter {
 
 export interface Track {
 	readonly index: number
+	readonly id: number
 	readonly type: 'video' | 'audio' | 'other'
 	readonly codec: string
 	readonly decodable: boolean

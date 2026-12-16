@@ -490,6 +490,7 @@ It serves as the base class for [`VideoTrack`](#class-videotrack-extends-track) 
 All tracks have these properties:
 
 - `index: <number>` The position of the track in `file.tracks`.
+- `id: <number>` The identifier the container gives the track, such as the `track_ID` in MP4 and MOV or the PID in MPEG-TS, or `0` where FFmpeg doesn't read one, as in Matroska, WebM and Ogg.
 - `type: <string>` One of `'video'`, `'audio'` or `'other'`.
 - `codec: <string>` The name of the codec, as in [`decoders.availableCodecs`](#decodersavailablecodecs).
 - `decodable: <boolean>` Is `true` if the loaded libraries have a decoder for the codec.

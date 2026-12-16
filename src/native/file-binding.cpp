@@ -132,6 +132,7 @@ File::info (const Napi::CallbackInfo &info)
 		const TrackInfo &track = file.tracks[i];
 		Napi::Object object = Napi::Object::New(env);
 		object.Set("index", Napi::Number::New(env, static_cast<double>(i)));
+		object.Set("id", Napi::Number::New(env, track.id));
 		object.Set("type", Napi::String::New(env, _typeName(track.type)));
 		object.Set("codec", Napi::String::New(env, track.codec));
 		object.Set("decodable", Napi::Boolean::New(env, track.decodable));
