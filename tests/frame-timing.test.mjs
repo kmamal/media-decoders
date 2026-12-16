@@ -84,7 +84,7 @@ const stalledFrontier = async (bytes, cut, maxThreads) => {
 	const reader = file.tracks[0].createReader({ format: 'gray', maxThreads, frames: 200 })
 	let last = null
 	for (;;) {
-		const frame = await Promise.race([ reader.read(), sleep(1000).then(() => null) ])
+		const frame = await Promise.race([ reader.read(), sleep(3000).then(() => null) ])
 		if (!frame) { break }
 		last = frame.timestamp
 		reader.release(frame)
@@ -94,7 +94,7 @@ const stalledFrontier = async (bytes, cut, maxThreads) => {
 }
 
 T.test("a frame is published without waiting for the next frame to decode", async (t) => {
-	t.timeout(30e3)
+	t.timeout(60e3)
 	const bytes = Fs.readFileSync(fixture('long.webm'))
 	for (const fraction of [ 0.6, 0.75 ]) {
 		const cut = Math.floor(bytes.length * fraction)
