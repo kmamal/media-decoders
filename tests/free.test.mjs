@@ -8,19 +8,12 @@ import { root, fixture } from './helpers/common.mjs'
 const C = (await import('../scripts/util/common.js')).default
 const freeDir = Path.join(root, 'ffmpeg/free')
 
-const runWithFree = (script) => {
+const runWithFree = async (script) => {
 	const tmp = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'media-decoders-free-'))
 	try {
-		Fs.cpSync(Path.join(root, 'src'), Path.join(tmp, 'src'), { recursive: true })
-		Fs.cpSync(Path.join(root, 'dist'), Path.join(tmp, 'dist'), { recursive: true, verbatimSymlinks: true })
-		for (const srcDir of [ freeDir, Path.join(freeDir, 'lib') ]) {
-			for (const name of Fs.readdirSync(srcDir)) {
-				if (!C.isFfmpegFile(name)) { continue }
-				const dst = Path.join(tmp, 'dist', name)
-				Fs.rmSync(dst, { force: true })
-				Fs.cpSync(Path.join(srcDir, name), dst, { verbatimSymlinks: true })
-			}
-		}
+		Fs.cpSync(Path.join(root, 'src/javascript'), Path.join(tmp, 'src/javascript'), { recursive: true })
+		Fs.cpSync(Path.join(root, 'dist'), Path.join(tmp, 'dist'), { recursive: true })
+		await C.copyFfmpeg('free', Path.join(tmp, 'dist'))
 		const scriptPath = Path.join(tmp, 'script.mjs')
 		Fs.writeFileSync(scriptPath, `import M from ${JSON.stringify(Path.join(tmp, 'src/javascript/index.js'))}\n${script}`)
 		return execFileSync(process.execPath, [ scriptPath ], { encoding: 'utf8' })
@@ -30,11 +23,11 @@ const runWithFree = (script) => {
 	}
 }
 
-T.test("free variant", (t) => {
+T.test("free variant", async (t) => {
 	t.timeout(30e3)
 	if (!Fs.existsSync(freeDir)) { return }
 
-	const output = runWithFree(`
+	const output = await runWithFree(`
 		const result = { availableCodecs: M.availableCodecs }
 		const h264 = await M.open(${JSON.stringify(fixture('h264.mp4'))})
 		result.h264 = h264.tracks.map((x) => [ x.codec, x.decodable ])

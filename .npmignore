@@ -2,11 +2,13 @@
 /tests/
 /docs/
 /ffmpeg/
-/build/
+/src/native/build/
 /dist/
 /publish/
 /scripts/clean.mjs
 /scripts/generate-fixtures.mjs
+/scripts/pretest.mjs
+/scripts/publish-platforms.mjs
 /scripts/release.mjs
 /scripts/test-native.mjs
 /scripts/upload-release.mjs

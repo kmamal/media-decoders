@@ -32,23 +32,32 @@
       "default": "./src/javascript/index.js"
     }
   },
-  "gypfile": true,
   "scripts": {
     "test": "npx @kmamal/testing",
     "test-native": "cd scripts && node test-native.mjs",
-    "install": "cd scripts && node install.mjs",
-    "download-release": "cd scripts && node download-release.mjs",
+    "pretest": "cd scripts && node pretest.mjs",
     "download-ffmpeg": "cd scripts && node download-ffmpeg.mjs",
     "build": "cd scripts && node build.mjs",
+    "build-from-source": "cd scripts && node build-from-source.mjs",
     "upload-release": "cd scripts && node upload-release.mjs",
+    "publish-platforms": "cd scripts && node publish-platforms.mjs",
     "release": "cd scripts && node release.mjs",
     "clean": "cd scripts && node clean.mjs",
     "generate-fixtures": "cd scripts && node generate-fixtures.mjs"
   },
   "devDependencies": {
     "@kmamal/testing": "0.0.34",
+    "modern-tar": "0.8.7",
     "node-addon-api": "8.9.2",
     "node-gyp": "13.2.0"
+  },
+  "optionalDependencies": {
+    "@kmamal/media-decoders-linux-x64": "0.1.7",
+    "@kmamal/media-decoders-linux-arm64": "0.1.7",
+    "@kmamal/media-decoders-darwin-x64": "0.1.7",
+    "@kmamal/media-decoders-darwin-arm64": "0.1.7",
+    "@kmamal/media-decoders-win32-x64": "0.1.7",
+    "@kmamal/media-decoders-win32-arm64": "0.1.7"
   },
   "config": {
     "ffmpeg": {
@@ -56,8 +65,5 @@
       "repo": "build-ffmpeg",
       "version": "9.0.2"
     }
-  },
-  "dependencies": {
-    "modern-tar": "0.8.7"
   }
 }

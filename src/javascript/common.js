@@ -1,4 +1,4 @@
-const bindings = require('../../dist/media_decoders.node')
+const bindings = require('./bindings.js')
 
 const pinned = new Set()
 

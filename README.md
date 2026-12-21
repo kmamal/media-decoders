@@ -17,11 +17,12 @@ Prebuilt binaries exist for x64 and arm architectures on all supported platforms
 npm install @kmamal/media-decoders
 ```
 
-Future versions of npm will require you to approve scripts before they run. Approve this package's script with:
+You do __not__ need to install FFmpeg yourself.
+The prebuilt addon and the FFmpeg libraries come in a separate package for each platform, like `@kmamal/media-decoders-linux-x64`, which npm installs automatically as an optional dependency.
+No install scripts run, so there is nothing to approve.
 
-```bash
-npm install-scripts approve @kmamal/media-decoders
-```
+Don't install with `--omit=optional`, since that leaves out the binaries.
+On other platforms, or to use your own build, see [Building from source](docs/building-from-source.md).
 
 ## Examples
 
@@ -148,6 +149,9 @@ If you don't actually need these codecs, and you still want to distribute your s
 - The `full` version of the binary includes the patented codecs.
 - The `free` version of the binary doesn't.
 
-The `full` binaries are downloaded by default into this package's `dist/` folder. You can replace them with the `free` binaries right before shipping. The best place to do this is as an extra step in you packaging process.
+The `full` binaries come in the prebuilt package for your platform (`node_modules/@kmamal/media-decoders-<platform>-<arch>/`).
+The `free` binaries are attached to each release of this package, as `ffmpeg-free-v<version>-<platform>-<arch>.tar.gz`.
+To ship the `free` binaries, copy the prebuilt package's files to a folder of your own, extract the `free` archive over them, and point `MEDIA_DECODERS_DIST` at that folder when your application runs.
+The best place to do this is as an extra step in your packaging process.
 
 Regardless what version of the binaries you download, this package functions the same way. The only observable difference is that the value of `availableCodecs` will be different.

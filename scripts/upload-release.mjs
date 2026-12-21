@@ -57,17 +57,7 @@ await Fs.promises.mkdir(C.dir.publish, { recursive: true })
 
 const freeDir = Path.join(C.dir.publish, 'ffmpeg-free')
 await Fs.promises.mkdir(freeDir, { recursive: true })
-for (const srcDir of [ Path.join(C.dir.ffmpeg, 'free'), Path.join(C.dir.ffmpeg, 'free/lib') ]) {
-	const names = await Fs.promises.readdir(srcDir)
-	for (const name of names) {
-		if (!C.isFfmpegFile(name)) { continue }
-		await Fs.promises.cp(
-			Path.join(srcDir, name),
-			Path.join(freeDir, name),
-			{ verbatimSymlinks: true },
-		)
-	}
-}
+await C.copyFfmpeg('free', freeDir)
 
 const assets = [
 	{ assetName: C.assetName, srcDir: C.dir.dist },

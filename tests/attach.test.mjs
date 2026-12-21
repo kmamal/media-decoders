@@ -232,7 +232,7 @@ T.test("a feed from a second install of the package is rejected", (t) => {
 	t.timeout(30e3)
 	const copy = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'media-decoders-copy-'))
 	try {
-		Fs.cpSync(Path.join(root, 'dist'), Path.join(copy, 'dist'), { recursive: true, verbatimSymlinks: true })
+		Fs.cpSync(Path.join(root, 'dist'), Path.join(copy, 'dist'), { recursive: true })
 		Fs.cpSync(Path.join(root, 'src/javascript'), Path.join(copy, 'src/javascript'), { recursive: true })
 		const script = `
 			const A = require('./src/javascript/index.js')
