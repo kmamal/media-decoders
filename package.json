@@ -1,5 +1,5 @@
 {
-  "version": "0.1.7",
+  "version": "0.1.8-0",
   "name": "@kmamal/media-decoders",
   "description": "Audio and video decoding for Node.js through FFmpeg",
   "keywords": [
@@ -52,12 +52,12 @@
     "node-gyp": "13.2.0"
   },
   "optionalDependencies": {
-    "@kmamal/media-decoders-linux-x64": "0.1.7",
-    "@kmamal/media-decoders-linux-arm64": "0.1.7",
-    "@kmamal/media-decoders-darwin-x64": "0.1.7",
-    "@kmamal/media-decoders-darwin-arm64": "0.1.7",
-    "@kmamal/media-decoders-win32-x64": "0.1.7",
-    "@kmamal/media-decoders-win32-arm64": "0.1.7"
+    "@kmamal/media-decoders-linux-x64": "0.1.8-0",
+    "@kmamal/media-decoders-linux-arm64": "0.1.8-0",
+    "@kmamal/media-decoders-darwin-x64": "0.1.8-0",
+    "@kmamal/media-decoders-darwin-arm64": "0.1.8-0",
+    "@kmamal/media-decoders-win32-x64": "0.1.8-0",
+    "@kmamal/media-decoders-win32-arm64": "0.1.8-0"
   },
   "config": {
     "ffmpeg": {
